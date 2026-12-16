@@ -1,0 +1,82 @@
+#include <juce_gui_extra/juce_gui_extra.h>
+#include "MainComponent.h"
+
+class SelfTester : public juce::Timer
+{
+public:
+    SelfTester (vpe::MainComponent* c, juce::File o) : comp (c), out (std::move (o)) { startTimer (300); }
+    void timerCallback() override
+    {
+        if (! comp) { stopTimer(); return; }
+        if (comp->selftestExportFinished())
+        {
+            stopTimer();
+            fprintf (stderr, "[VPE] SELFTEST export=%s file=%s\n", comp->selftestExportSucceeded() ? "ok" : "fail", out.getFullPathName().toRawUTF8());
+            juce::JUCEApplication::getInstance()->systemRequestedQuit();
+            return;
+        }
+        if (! started && comp->selftestAnalysisReady() && comp->project().snapshot()->notes.size() > 0)
+        { started = true; comp->selftestEditAndExport (out); }
+    }
+    vpe::MainComponent* comp; juce::File out; bool started = false;
+};
+
+class MainWindow : public juce::DocumentWindow
+{
+public:
+    MainWindow (const juce::String& file, const juce::String& shotPath, const juce::String& selftestPath = {})
+        : DocumentWindow ("Vocal Pitch Editor", juce::Colour (0xff17191d), allButtons)
+    {
+        setUsingNativeTitleBar (true);
+        setContentOwned (new vpe::MainComponent (file), true);
+        setSize (1400, 900);
+        setVisible (true);
+        if (selftestPath.isNotEmpty()) tester = std::make_unique<SelfTester> (dynamic_cast<vpe::MainComponent*> (getContentComponent()), juce::File (selftestPath));
+        if (shotPath.isNotEmpty())
+        {
+            juce::Component::SafePointer<MainWindow> safe (this);
+            juce::Timer::callAfterDelay (4000, [safe, shotPath]
+            {
+                if (! safe) return;
+                if (auto* c = safe->getContentComponent())
+                {
+                    auto img = c->createComponentSnapshot (c->getLocalBounds(), true);
+                    juce::File f (shotPath);
+                    f.deleteFile();
+                    juce::FileOutputStream os (f);
+                    juce::PNGImageFormat png;
+                    png.writeImageToStream (img, os);
+                    os.flush();
+                }
+                juce::JUCEApplication::getInstance()->systemRequestedQuit();
+            });
+        }
+    }
+    void closeButtonPressed() override { juce::JUCEApplication::getInstance()->systemRequestedQuit(); }
+    std::unique_ptr<SelfTester> tester;
+};
+
+class VPEApp : public juce::JUCEApplication
+{
+public:
+    const juce::String getApplicationName() override { return "Vocal Pitch Editor"; }
+    const juce::String getApplicationVersion() override { return "1.0.0"; }
+    void initialise (const juce::String&) override
+    {
+        const auto args = getCommandLineParameterArray();
+        juce::String file, shot, selftest;
+        for (int i = 0; i < args.size(); ++i)
+        {
+            if (args[i] == "--shot" && i + 1 < args.size()) shot = args[++i];
+            else if (args[i] == "--selftest" && i + 1 < args.size()) selftest = args[++i];
+            else if (! args[i].startsWith ("--")) file = args[i];
+        }
+        w = std::make_unique<MainWindow> (file, shot, selftest);
+    }
+    void shutdown() override { w.reset(); }
+    void systemRequestedQuit() override { quit(); }
+private:
+    std::unique_ptr<MainWindow> w;
+};
+
+START_JUCE_APPLICATION (VPEApp)
