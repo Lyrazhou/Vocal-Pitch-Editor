@@ -19,12 +19,12 @@ jobs:
       - name: Package
         run: |
           mkdir dist
-          copy build\VocalPitchEditor_artefacts\Release\VocalPitchEditor.exe dist\
+          copy build\VocalPitchEditor_artefacts\Release\XianXiuYin.exe dist\
           copy README.md dist\
           xcopy /E /I testdata dist\testdata
       - uses: actions/upload-artifact@v4
         with:
-          name: VocalPitchEditor-Windows-x64
+          name: XianXiuYin-Windows-x64
           path: dist
           if-no-files-found: error
 
@@ -47,4 +47,4 @@ jobs:
       - name: Player test
         run: ./build-linux/vpe_player_test testdata/sample_notes_C4_E4_G4_A4.wav
       - name: GUI selftest (xvfb)
-        run: timeout 120 xvfb-run -a ./build-linux/VocalPitchEditor_artefacts/Release/VocalPitchEditor testdata/sample_notes_C4_E4_G4_A4.wav --selftest /tmp/selftest.wav
+        run: timeout 120 xvfb-run -a ./build-linux/VocalPitchEditor_artefacts/Release/XianXiuYin testdata/sample_notes_C4_E4_G4_A4.wav --selftest /tmp/selftest.wav

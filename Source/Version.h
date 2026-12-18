@@ -1,0 +1,16 @@
+#pragma once
+#include <juce_core/juce_core.h>
+
+// Release version scheme: release date (YYMMDD) + letter for the Nth release of that day.
+// 2026-12-18, first release of the day -> v261218A  (set VPE_VERSION_STRING in CMakeLists.txt)
+#ifndef VPE_VERSION_STRING
+ #define VPE_VERSION_STRING "v261218A"
+#endif
+
+namespace vpe
+{
+inline juce::String productNameUtf8() { return juce::String::fromUTF8 ("弦修音"); }
+inline juce::String englishName()     { return "XianXiuYin"; }
+inline juce::String versionString()   { return VPE_VERSION_STRING; }
+inline juce::String titleWithVersion() { return productNameUtf8() + juce::String::fromUTF8 (" ") + versionString(); }
+}

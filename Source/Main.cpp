@@ -1,5 +1,9 @@
 #include <juce_gui_extra/juce_gui_extra.h>
 #include "MainComponent.h"
+#include "Version.h"
+#if JUCE_WINDOWS
+ #include <windows.h>
+#endif
 
 class SelfTester : public juce::Timer
 {
@@ -25,12 +29,26 @@ class MainWindow : public juce::DocumentWindow
 {
 public:
     MainWindow (const juce::String& file, const juce::String& shotPath, const juce::String& selftestPath = {})
-        : DocumentWindow ("Vocal Pitch Editor", juce::Colour (0xff17191d), allButtons)
+        : DocumentWindow (vpe::titleWithVersion(), juce::Colour (0xff17191d), allButtons)
     {
         setUsingNativeTitleBar (true);
         setContentOwned (new vpe::MainComponent (file), true);
         setSize (1400, 900);
         setVisible (true);
+        // start maximised (screenshot / self-test modes keep a fixed size so the output is reproducible)
+        if (shotPath.isEmpty() && selftestPath.isEmpty())
+        {
+           #if JUCE_WINDOWS
+            if (auto* peer = getPeer())
+                if (auto* hwnd = peer->getNativeHandle())
+                {
+                    ::ShowWindow ((HWND) hwnd, SW_MAXIMIZE);
+                    return;
+                }
+           #endif
+            if (auto* d = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay())
+                setBounds (d->userArea);
+        }
         if (selftestPath.isNotEmpty()) tester = std::make_unique<SelfTester> (dynamic_cast<vpe::MainComponent*> (getContentComponent()), juce::File (selftestPath));
         if (shotPath.isNotEmpty())
         {
@@ -59,8 +77,8 @@ public:
 class VPEApp : public juce::JUCEApplication
 {
 public:
-    const juce::String getApplicationName() override { return "Vocal Pitch Editor"; }
-    const juce::String getApplicationVersion() override { return "1.0.0"; }
+    const juce::String getApplicationName() override { return vpe::productNameUtf8(); }
+    const juce::String getApplicationVersion() override { return vpe::versionString(); }
     void initialise (const juce::String&) override
     {
         const auto args = getCommandLineParameterArray();
@@ -71,6 +89,7 @@ public:
             else if (args[i] == "--selftest" && i + 1 < args.size()) selftest = args[++i];
             else if (! args[i].startsWith ("--")) file = args[i];
         }
+        vpe::MainComponent::setSuppressAudioAlert (shot.isNotEmpty() || selftest.isNotEmpty());
         w = std::make_unique<MainWindow> (file, shot, selftest);
     }
     void shutdown() override { w.reset(); }

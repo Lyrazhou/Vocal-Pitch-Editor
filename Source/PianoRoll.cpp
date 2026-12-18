@@ -263,11 +263,18 @@ void PianoRoll::paint (juce::Graphics& g)
             g.fillRect (0.0f, y + 0.5f, w, pxPerSemitone - 1.0f);
             g.setColour (juce::Colour (0xff3a3a3a));
             g.drawRect (0.0f, y + 0.5f, w, pxPerSemitone - 1.0f, 0.7f);
-            if (m % 12 == 0 && pxPerSemitone >= 12)
+            if (! black && pxPerSemitone >= 10)
             {
-                g.setColour (juce::Colour (0xff2a2a2a));
-                g.setFont (juce::Font (juce::jmin (13.0f, pxPerSemitone * 0.8f)));
-                g.drawText ("C" + juce::String (m / 12 - 1), juce::Rectangle<float> (2, y, w - 3, (float) pxPerSemitone), juce::Justification::centredRight);
+                static const char* noteNames[] = { "C", "", "D", "", "E", "F", "", "G", "", "A", "", "B" };
+                const int pc = ((m % 12) + 12) % 12;
+                juce::String txt (noteNames[pc]);
+                if (txt.isNotEmpty())
+                {
+                    if (pc == 0) txt += juce::String (m / 12 - 1);       // octave number on C
+                    g.setColour (juce::Colour (0xff2a2a2a));
+                    g.setFont (juce::Font (juce::jmin (11.0f, pxPerSemitone * 0.7f)));
+                    g.drawText (txt, juce::Rectangle<float> (2, y, w - 3, (float) pxPerSemitone), juce::Justification::centredRight);
+                }
             }
         }
         g.setColour (Col::line);
@@ -416,6 +423,7 @@ void PianoRoll::mouseDown (const juce::MouseEvent& e)
 
     if (e.x < keysW)
     {
+        owner.stopAudition();
         drag = Drag::ScrollKeys;
         dragStartTopMidi = topMidi;
         return;
@@ -431,6 +439,7 @@ void PianoRoll::mouseDown (const juce::MouseEvent& e)
     Note* hit = findNoteAt (snap, (float) e.x, (float) e.y);
     if (e.mods.isPopupMenu())
     {
+        owner.stopAudition();
         if (hit) showContextMenu (hit, e.getScreenPosition());
         drag = Drag::None;
         return;
@@ -439,6 +448,7 @@ void PianoRoll::mouseDown (const juce::MouseEvent& e)
 
     if (hit == nullptr)
     {
+        owner.stopAudition();
         if (! additive && ! toggle) { owner.project().modify ([] (std::vector<Note>& v) { for (auto& n : v) n.selected = false; }); refreshSnapshot(); owner.notifySelectionChanged(); }
         drag = Drag::Marquee;
         marqueeAdditive = additive || toggle;
@@ -452,8 +462,9 @@ void PianoRoll::mouseDown (const juce::MouseEvent& e)
         return;
     }
 
-    const int hitId = hit->id;
-    const double hitStart = hit->start, hitEnd = hit->end;
+    const Note hitCopy = *hit;                       // selectOnly() refreshes the snapshot, so keep a copy
+    const int hitId = hitCopy.id;
+    const double hitStart = hitCopy.start, hitEnd = hitCopy.end;
     if (! hit->selected || toggle) selectOnly (hitId, additive, toggle);
     else if (additive) selectOnly (hitId, true, false);
 
@@ -464,6 +475,8 @@ void PianoRoll::mouseDown (const juce::MouseEvent& e)
     else if (e.x >= x1 - margin) drag = Drag::ResizeR;
     else drag = Drag::Pitch;
 
+    auditionNoteId = hitId;
+    owner.auditionBegin (hitCopy, true);   // preview the note; stays looping while dragging
     dragStarts.clear();
     for (auto& n : snap->notes) if (n.selected) dragStarts.push_back ({ n.id, n.start, n.end, n.origMidi, n.targetMidi });
     dragStartTime = xToTime ((float) e.x);
@@ -541,6 +554,7 @@ void PianoRoll::mouseDrag (const juce::MouseEvent& e)
             });
             refreshSnapshot();
             notifyEdited (minStartOfSelected(), maxEndOfSelected());
+            updateAuditionFromSnapshot();
             repaint();
             return;
         }
@@ -570,6 +584,7 @@ void PianoRoll::mouseDrag (const juce::MouseEvent& e)
             });
             refreshSnapshot();
             notifyEdited (minStartOfSelected(), maxEndOfSelected());
+            updateAuditionFromSnapshot();
             repaint();
             return;
         }
@@ -578,11 +593,23 @@ void PianoRoll::mouseDrag (const juce::MouseEvent& e)
 
 void PianoRoll::mouseUp (const juce::MouseEvent&)
 {
+    const bool wasNoteDrag = (drag == Drag::Pitch || drag == Drag::ResizeL || drag == Drag::ResizeR);
+    const bool moved = didMove;
     if (drag == Drag::Marquee) marqueeVisible = false;
     drag = Drag::None;
     dragStarts.clear();
     refreshSnapshot();
+    if (wasNoteDrag) owner.auditionRelease (moved);
+    auditionNoteId = -1;
     repaint();
+}
+
+// keeps the audition loop in sync with the note being dragged
+void PianoRoll::updateAuditionFromSnapshot()
+{
+    if (! owner.isAuditioning() || ! snap) return;
+    for (auto& n : snap->notes)
+        if (n.id == auditionNoteId) { owner.auditionUpdate (n); break; }
 }
 
 void PianoRoll::mouseDoubleClick (const juce::MouseEvent& e)
@@ -597,6 +624,7 @@ void PianoRoll::mouseDoubleClick (const juce::MouseEvent& e)
     owner.project().modify ([id] (std::vector<Note>& v) { for (auto& n : v) if (n.id == id) n.targetMidi = n.origMidi; });
     refreshSnapshot();
     notifyEdited (hS - 0.1, hE + 0.1);
+    for (auto& n : snap->notes) if (n.id == id) { auditionNoteId = id; owner.auditionBegin (n, true); break; }
     owner.notifySelectionChanged();
     repaint();
 }
@@ -763,7 +791,7 @@ bool PianoRoll::keyPressed (const juce::KeyPress& k)
     if (code == juce::KeyPress::homeKey) { owner.seekTo (0.0); return true; }
     if (code == juce::KeyPress::upKey) { shiftSelectedBy (1); return true; }
     if (code == juce::KeyPress::downKey) { shiftSelectedBy (-1); return true; }
-    if (code == juce::KeyPress::escapeKey) { drag = Drag::None; return true; }
+    if (code == juce::KeyPress::escapeKey) { drag = Drag::None; owner.stopAudition(); return true; }
     if (code == '+' || code == '=') { zoomAt ((float) canvasRect().getCentreX(), 1.2); return true; }
     if (code == '-' || code == '_') { zoomAt ((float) canvasRect().getCentreX(), 1.0 / 1.2); return true; }
     return false;

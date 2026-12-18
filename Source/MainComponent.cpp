@@ -12,6 +12,50 @@ namespace vpe
 
 void BusyOverlay::paint (juce::Graphics& g) { g.fillAll (juce::Colours::black.withAlpha (0.58f)); }
 
+bool MainComponent::suppressAudioAlert = false;
+
+void BusyBarComponent::setProgress (double v, bool indeterminate)
+{
+    v = juce::jlimit (0.0, 1.0, v);
+    const bool changed = (v != value) || (indeterminate != indet);
+    value = v; indet = indeterminate;
+    if (changed) repaint();
+}
+
+void BusyBarComponent::paint (juce::Graphics& g)
+{
+    auto r = getLocalBounds().toFloat().reduced (0.0f, 2.0f);
+    const float h = r.getHeight();
+    const float rad = h * 0.5f;
+    g.setColour (Col::panel2);
+    g.fillRoundedRectangle (r, rad);
+    g.setColour (Col::line);
+    g.drawRoundedRectangle (r, rad, 1.0f);
+    if (indet)
+    {
+        // indeterminate: a soft highlight sweeps across the track (no misleading percentage)
+        const double t = std::fmod (juce::Time::getMillisecondCounterHiRes() * 0.001, 1.5) / 1.5;
+        const float w = r.getWidth() * 0.30f;
+        const float x0 = r.getX() - w + (float) t * (r.getWidth() + w);
+        juce::Graphics::ScopedSaveState ss (g);
+        juce::Path clip; clip.addRoundedRectangle (r, rad);
+        g.reduceClipRegion (clip);
+        juce::ColourGradient gr (Col::accent.withAlpha (0.0f), x0, 0.0f, Col::accent, x0 + w * 0.5f, 0.0f, false);
+        gr.addColour (1.0, Col::accent.withAlpha (0.0f));
+        g.setGradientFill (gr);
+        g.fillRect (x0, r.getY(), w, h);
+    }
+    else
+    {
+        if (value > 0.0)
+        {
+            auto f = r.withWidth (juce::jmax (rad * 2.0f, r.getWidth() * (float) value));
+            g.setColour (Col::accent);
+            g.fillRoundedRectangle (f, rad);
+        }
+    }
+}
+
 static juce::Font mkFont (float size, bool bold = false)
 {
     return juce::Font (size, bold ? juce::Font::bold : juce::Font::plain);
@@ -41,12 +85,18 @@ MainComponent::MainComponent (const juce::String& initialFile)
     roll = std::make_unique<PianoRoll> (*this);
     addAndMakeVisible (*roll);
     setSize (1400, 900);
-    setAudioChannels (0, 2);
+    initAudioDevice();
     startTimerHz (30);
     lastDir = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory);
     refreshInspector();
     refreshToolbarState();
     if (initialFile.isNotEmpty()) juce::MessageManager::callAsync ([this, initialFile] { loadFile (juce::File (initialFile)); });
+    if (! audioDeviceRunning() && ! suppressAudioAlert)
+        juce::MessageManager::callAsync ([this]
+        {
+            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, juce::String::fromUTF8 ("音频输出"),
+                juce::String::fromUTF8 ("未找到可用的音频输出设备，播放时不会有声音。\n\n请点击工具栏的“音频设置”选择输出设备（或检查系统声音设置、蓝牙/USB 设备连接）。\n编辑和导出 WAV/FLAC/MP3 不受影响，诊断信息已写入临时目录 XianXiuYin_audio_log.txt。"));
+        });
 }
 
 MainComponent::~MainComponent()
@@ -75,20 +125,22 @@ void MainComponent::buildControls()
 {
     titleLabel.setFont (mkFont (18, true));
     titleLabel.setJustificationType (juce::Justification::centredLeft);
-    titleLabel.setText ("Vocal Pitch Editor", juce::dontSendNotification);
+    titleLabel.setText (vpe::titleWithVersion(), juce::dontSendNotification);
     addAndMakeVisible (titleLabel);
 
     setupButton (openBtn, juce::String::fromUTF8 ("打开干声"), juce::String::fromUTF8 ("打开歌声音轨 (WAV / MP3 / FLAC / AIFF / OGG)"));
     setupButton (exportBtn, juce::String::fromUTF8 ("导出"), juce::String::fromUTF8 ("导出处理后的音频 (WAV / FLAC / MP3)"));
     setupButton (undoBtn, juce::String::fromUTF8 ("撤销"), juce::String::fromUTF8 ("撤销 (Ctrl+Z)"));
     setupButton (redoBtn, juce::String::fromUTF8 ("重做"), juce::String::fromUTF8 ("重做 (Ctrl+Y)"));
-    setupButton (playBtn, juce::String::fromUTF8 ("播放"), juce::String::fromUTF8 ("播放 / 停止 (空格)"));
+    setupButton (playBtn, juce::String::fromUTF8 ("播放"), juce::String::fromUTF8 ("播放 / 停止 (空格)。点击或拖动音符可试听该音符"));
     setupButton (loopBtn, juce::String::fromUTF8 ("循环"), juce::String::fromUTF8 ("循环播放选中区域（或整首）"));
     setupButton (selectAllBtn, juce::String::fromUTF8 ("全选"), juce::String::fromUTF8 ("全选音符 (Ctrl+A)"));
     setupButton (resetAllBtn, juce::String::fromUTF8 ("全部还原"), juce::String::fromUTF8 ("将所有音符的音高还原为原始"));
     setupButton (fitBtn, juce::String::fromUTF8 ("适应窗口"), juce::String::fromUTF8 ("适应窗口 (F)"));
     setupButton (helpBtn, juce::String::fromUTF8 ("帮助"), juce::String::fromUTF8 ("快捷键和说明"));
-    for (auto* b : { &openBtn, &exportBtn, &undoBtn, &redoBtn, &playBtn, &loopBtn, &selectAllBtn, &resetAllBtn, &fitBtn, &helpBtn })
+    setupButton (audioBtn, juce::String::fromUTF8 ("音频设置"), juce::String::fromUTF8 ("选择音频输出设备、测试扬声器"));
+    setupButton (aboutBtn, juce::String::fromUTF8 ("关于"), juce::String::fromUTF8 ("版本与版权信息"));
+    for (auto* b : { &openBtn, &exportBtn, &undoBtn, &redoBtn, &playBtn, &loopBtn, &selectAllBtn, &resetAllBtn, &fitBtn, &audioBtn, &aboutBtn, &helpBtn })
         addAndMakeVisible (*b);
     loopBtn.setClickingTogglesState (true);
 
@@ -101,6 +153,8 @@ void MainComponent::buildControls()
     resetAllBtn.onClick = [this] { pushAllReset(); };
     fitBtn.onClick = [this] { doFit(); };
     helpBtn.onClick = [this] { showHelp(); };
+    audioBtn.onClick = [this] { showAudioSettings(); };
+    aboutBtn.onClick = [this] { showAbout(); };
 
     setupLabel (qualityLbl, 13, Col::textDim); qualityLbl.setText (juce::String::fromUTF8 ("检测精度"), juce::dontSendNotification);
     setupLabel (rootLbl, 13, Col::textDim); rootLbl.setText (juce::String::fromUTF8 ("调"), juce::dontSendNotification);
@@ -249,7 +303,7 @@ void MainComponent::buildControls()
     busyText.setFont (mkFont (20, true));
     busyText.setColour (juce::Label::textColourId, Col::text);
     busyText.setJustificationType (juce::Justification::centred);
-    busyBar.setPercentageDisplay (false);
+    busyBar.setProgress (0.0, true);
         setupButton (busyCancel, juce::String::fromUTF8 ("取消"), "");
     busyCancel.onClick = [this]
     {
@@ -282,7 +336,7 @@ void MainComponent::resized()
     place (playBtn, 64); place (loopBtn, 56);
     top.removeFromLeft (10);
     place (selectAllBtn, 56); place (resetAllBtn, 76);
-    top.removeFromRight (6); place (helpBtn, 50); place (fitBtn, 70);
+    top.removeFromRight (6); place (helpBtn, 50); place (aboutBtn, 50); place (audioBtn, 76); place (fitBtn, 70);
 
     int x = row2.getX();
     auto row2place = [&row2] (juce::Component& c, int w) { c.setBounds (row2.removeFromLeft (w)); row2.removeFromLeft (8); };
@@ -330,6 +384,7 @@ void MainComponent::resized()
 bool MainComponent::keyPressed (const juce::KeyPress& k)
 {
     // keys reach the focused component first; unhandled ones bubble up to here
+    if (k.getKeyCode() == juce::KeyPress::escapeKey) { stopAudition(); return true; }
     return roll ? roll->keyPressed (k) : false;
 }
 
@@ -357,13 +412,25 @@ void MainComponent::paint (juce::Graphics& g)
 double MainComponent::playheadSeconds() const
 {
     const double sr = proj.audio.sampleRate > 0 ? proj.audio.sampleRate : 44100.0;
+    if (! audioDeviceRunning()) return fallbackPos;
     return (double) play.getPosition() / sr;
+}
+
+bool MainComponent::isPlaying() const { return play.isPlaying() || fallbackPlaying; }
+
+bool MainComponent::audioDeviceRunning() const
+{
+    const auto& dm = const_cast<MainComponent*> (this)->deviceManager;
+    return dm.getCurrentAudioDevice() != nullptr && ! audioStalled;
 }
 
 void MainComponent::seekTo (double seconds)
 {
+    stopAudition();
     const double sr = proj.audio.sampleRate > 0 ? proj.audio.sampleRate : 44100.0;
-    play.setPosition ((juce::int64) std::llround (std::max (0.0, seconds) * sr));
+    seconds = std::max (0.0, seconds);
+    play.setPosition ((juce::int64) std::llround (seconds * sr));
+    fallbackPos = seconds;
     lastPlayhead = seconds;
     if (roll) roll->setPlayhead (seconds);
 }
@@ -371,7 +438,217 @@ void MainComponent::seekTo (double seconds)
 void MainComponent::togglePlay()
 {
     if (proj.audio.numSamples <= 0 || proj.track.frameCount() == 0) return;
+    stopAudition();
+    if (! audioDeviceRunning())
+    {
+        // no audio device: keep the UI usable, advance the playhead from the timer
+        if (fallbackPlaying) fallbackPlaying = false;
+        else
+        {
+            updateLoopFromSelection();
+            fallbackPos = std::clamp (fallbackPos, 0.0, proj.duration());
+            fallbackLastMs = juce::Time::getMillisecondCounterHiRes();
+            fallbackPlaying = true;
+        }
+        refreshToolbarState();
+        return;
+    }
     if (play.isPlaying()) play.stop(); else { updateLoopFromSelection(); play.play(); }
+    refreshToolbarState();
+}
+
+void MainComponent::tickFallbackPlayback()
+{
+    if (! fallbackPlaying) return;
+    const double now = juce::Time::getMillisecondCounterHiRes();
+    const double dt = std::clamp ((now - fallbackLastMs) / 1000.0, 0.0, 0.25);
+    fallbackLastMs = now;
+    const double dur = proj.duration();
+    fallbackPos += dt;
+    if (fallbackLoopB > fallbackLoopA && fallbackPos >= fallbackLoopB) fallbackPos = fallbackLoopA;
+    else if (fallbackPos >= dur) { fallbackPos = dur; fallbackPlaying = false; }
+}
+
+// ---------------------------------------------------------------------------
+// Audio device set-up: try the default backend first, then every other backend.
+// The previous version silently gave up when the default device failed, which left
+// the playhead frozen and no sound at all.
+void MainComponent::initAudioDevice()
+{
+    setAudioChannels (0, 2);
+    if (deviceManager.getCurrentAudioDevice() == nullptr)
+    {
+        auto& types = deviceManager.getAvailableDeviceTypes();
+        juce::StringArray names;
+        for (auto* t : types) if (t != nullptr) names.add (t->getTypeName());
+        auto rank = [] (const juce::String& n)
+        {
+            const auto l = n.toLowerCase();
+            if (l.contains ("wasapi")) return 0;
+            if (l.contains ("directsound") || l.contains ("dsound")) return 1;
+            if (l.contains ("asio")) return 3;
+            return 2;
+        };
+        std::sort (names.begin(), names.end(), [&rank] (const juce::String& a, const juce::String& b)
+        {
+            const int ra = rank (a), rb = rank (b);
+            if (ra != rb) return ra < rb;
+            return a.compare (b) < 0;
+        });
+        for (auto& n : names)
+        {
+            deviceManager.setCurrentAudioDeviceType (n, true);
+            if (deviceManager.getCurrentAudioDevice() != nullptr) break;
+        }
+    }
+    if (auto* d = deviceManager.getCurrentAudioDevice())
+    {
+        audioDeviceName = d->getName();
+        devSampleRate = d->getCurrentSampleRate() > 0.0 ? d->getCurrentSampleRate() : 44100.0;
+    }
+    else audioErrorText = juce::String::fromUTF8 ("未找到可用的音频输出设备");
+    writeAudioLog();
+}
+
+juce::String MainComponent::audioDeviceDescription() const
+{
+    const auto& dm = const_cast<MainComponent*> (this)->deviceManager;
+    if (auto* d = dm.getCurrentAudioDevice())
+        return juce::String (d->getName()) + juce::String::formatted ("  %.1f kHz / %d samples", d->getCurrentSampleRate() / 1000.0, d->getCurrentBufferSizeSamples());
+    return audioErrorText.isNotEmpty() ? audioErrorText : juce::String::fromUTF8 ("未找到音频输出设备");
+}
+
+void MainComponent::writeAudioLog()
+{
+    juce::String log;
+    log << "XianXiuYin " << vpe::versionString() << "\n"
+        << "date: " << juce::Time::getCurrentTime().toString (true, true) << "\n"
+        << "device types:\n";
+    for (auto* t : deviceManager.getAvailableDeviceTypes())
+        if (t != nullptr) log << "  - " << t->getTypeName() << "\n";
+    if (auto* d = deviceManager.getCurrentAudioDevice())
+        log << "opened: " << d->getName() << "  sr=" << d->getCurrentSampleRate()
+            << "  buffer=" << d->getCurrentBufferSizeSamples() << "  outs=" << d->getActiveOutputChannels().countNumberOfSetBits() << "\n";
+    else
+        log << "opened: NONE  (" << audioErrorText << ")\n";
+    log << "callbacks so far: " << (juce::int64) callbackCount.load() << (audioStalled ? "  (CALLBACK STALLED)" : "") << "\n"
+        << "OS: " << juce::SystemStats::getOperatingSystemName() << "\n";
+    const auto f = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("XianXiuYin_audio_log.txt");
+    f.replaceWithText (log);
+}
+
+void MainComponent::showAudioSettings()
+{
+    auto* selector = new juce::AudioDeviceSelectorComponent (deviceManager, 0, 0, 1, 2, false, false, true, false);
+    selector->setSize (560, 300);
+    auto* content = new juce::Component();
+    content->setSize (560, 336);
+    content->addAndMakeVisible (selector);
+    auto* testBtn = new juce::TextButton (juce::String::fromUTF8 ("播放测试音 (1 秒)"));
+    testBtn->setBounds (360, 306, 190, 26);
+    content->addAndMakeVisible (testBtn);
+    auto* safe = new juce::Component::SafePointer<MainComponent> (this);
+    testBtn->onClick = [safe] { if (auto* c = safe->getComponent()) c->startTestTone(); };
+    juce::DialogWindow::LaunchOptions o;
+    o.content.setOwned (content);
+    o.dialogTitle = juce::String::fromUTF8 ("音频设置 — 选择输出设备");
+    o.dialogBackgroundColour = Col::panel;
+    o.escapeKeyTriggersCloseButton = true;
+    o.useNativeTitleBar = true;
+    o.resizable = false;
+    o.componentToCentreAround = this;
+    o.launchAsync();
+}
+
+void MainComponent::startTestTone()
+{
+    if (! audioDeviceRunning()) { juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, juce::String::fromUTF8 ("音频输出"), audioDeviceDescription()); return; }
+    tonePhase = 0.0;
+    toneSamplesLeft.store ((int) std::lround (devSampleRate * 1.0));
+}
+
+void MainComponent::showAbout()
+{
+    const auto msg = juce::String::fromUTF8 ("弦修音（XianXiuYin） ") + vpe::versionString() + juce::String::fromUTF8 ("\n")
+        + juce::String::fromUTF8 ("歌声音高修复工具（Vocal Pitch Editor）\n\n")
+        + juce::String::fromUTF8 ("版权 © 2026 弦修音\n")
+        + juce::String::fromUTF8 ("本软件由天琴工作室（Lyra Studio）出品，海舟（Lyrazhou）制作\n")
+        + juce::String::fromUTF8 ("联系方式：fantasyland@163.com\n\n")
+        + juce::String::fromUTF8 ("音频引擎：WORLD 声码器（BSD-3-Clause）\n界面框架：JUCE\nMP3 编码：LAME（LGPL）\n")
+        + juce::String::fromUTF8 ("音频诊断日志：") + juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("XianXiuYin_audio_log.txt").getFullPathName();
+    juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, juce::String::fromUTF8 ("关于 弦修音"), msg);
+}
+
+// ---------------------------------------------------------------------------
+// Audition: clicking a note plays it, dragging a note keeps it sounding, and the
+// note keeps looping for a short time after the mouse is released.
+void MainComponent::auditionBegin (const Note& n, bool loopMode)
+{
+    if (proj.audio.numSamples <= 0 || proj.track.frameCount() == 0) return;
+    const double sr = proj.audio.sampleRate;
+    const double a = std::max (0.0, n.start - 0.04), b = std::min (proj.duration(), n.end + 0.04);
+    auditionA = (juce::int64) std::llround (a * sr);
+    auditionB = (juce::int64) std::llround (std::max (b, a + 0.08) * sr);
+    auditionA = std::max ((juce::int64) 0, auditionA);
+    auditionB = std::min ((juce::int64) proj.audio.numSamples, std::max (auditionB, auditionA + (juce::int64) (0.08 * sr)));
+    auditionNoteId = n.id;
+    auditionLoop = loopMode;
+    auditionActive = true;
+    auditionHoldUntilMs = 0.0;
+    fallbackLoopA = a; fallbackLoopB = b;
+    if (! audioDeviceRunning())
+    {
+        fallbackPos = a; fallbackPlaying = true; fallbackLastMs = juce::Time::getMillisecondCounterHiRes();
+        return;
+    }
+    play.setLoop (loopMode, auditionA, auditionB);
+    play.setPosition (auditionA);
+    play.play();
+    rend.setPrioritySample (auditionA);
+    refreshToolbarState();
+}
+
+void MainComponent::auditionUpdate (const Note& n)
+{
+    if (! auditionActive || n.id != auditionNoteId) return;
+    const double sr = proj.audio.sampleRate;
+    const double a = std::max (0.0, n.start - 0.04), b = std::min (proj.duration(), n.end + 0.04);
+    const juce::int64 na = std::max ((juce::int64) 0, (juce::int64) std::llround (a * sr));
+    const juce::int64 nb = std::min ((juce::int64) proj.audio.numSamples, std::max ((juce::int64) std::llround (b * sr), na + (juce::int64) (0.08 * sr)));
+    fallbackLoopA = a; fallbackLoopB = b;
+    if (na == auditionA && nb == auditionB) return;
+    auditionA = na; auditionB = nb;
+    if (! audioDeviceRunning())
+    {
+        if (fallbackPos < a || fallbackPos > b) fallbackPos = a;
+        return;
+    }
+    play.setLoop (auditionLoop, auditionA, auditionB);
+    if (play.getPosition() < auditionA || play.getPosition() > auditionB) play.setPosition (auditionA);
+    rend.setPrioritySample (play.getPosition());
+}
+
+void MainComponent::auditionRelease (bool didMove)
+{
+    if (! auditionActive) return;
+    if (! didMove)                         // a plain click: play the note once and stop
+    {
+        auditionLoop = false;
+        if (audioDeviceRunning()) play.setLoop (false, 0, 0);
+    }
+    // a dragged note keeps looping for another 1.2 s so the result can be heard
+    auditionHoldUntilMs = auditionLoop ? juce::Time::getMillisecondCounterHiRes() + 1200.0 : juce::Time::getMillisecondCounterHiRes();
+}
+
+void MainComponent::stopAudition()
+{
+    if (! auditionActive) return;
+    auditionActive = false;
+    auditionNoteId = -1;
+    play.stop();
+    play.setLoop (false, 0, 0);
+    fallbackPlaying = false;
+    updateLoopFromSelection();
     refreshToolbarState();
 }
 
@@ -391,6 +668,7 @@ int MainComponent::countSelectedSafe()
 
 void MainComponent::updateLoopFromSelection()
 {
+    if (auditionActive) return;                       // audition owns the loop/position while it runs
     if (! play.isLooping() && ! loopBtn.getToggleState()) return;
     auto ns = proj.snapshot();
     double a = 0.0, b = proj.duration();
@@ -399,23 +677,71 @@ void MainComponent::updateLoopFromSelection()
     if (any) { a = std::max (0.0, s0 - 0.25); b = std::min (proj.duration(), s1 + 0.25); }
     const double sr = proj.audio.sampleRate;
     play.setLoop (loopBtn.getToggleState(), (juce::int64) (a * sr), (juce::int64) (b * sr));
+    if (loopBtn.getToggleState()) { fallbackLoopA = a; fallbackLoopB = b; } else { fallbackLoopA = 0.0; fallbackLoopB = -1.0; }
 }
 
 void MainComponent::timerCallback()
 {
+    // keep the audio state fresh (device may be opened/closed via the settings dialog)
+    // watchdog: a device can be "open" while its callback never runs (driver/VM/RDP quirks).
+    // If that happens, fall back to timer playback so the UI stays usable.
+    {
+        const auto cc = callbackCount.load();
+        const bool devOpen = deviceManager.getCurrentAudioDevice() != nullptr;
+        const double nowMs = juce::Time::getMillisecondCounterHiRes();
+        if (devOpen)
+        {
+            if (cc != lastCallbackCount) { lastCallbackCount = cc; lastCallbackChangeMs = nowMs; audioStalled = false; audioErrorText.clear(); }
+            else if (! audioStalled && (isPlaying() || toneSamplesLeft.load() > 0) && nowMs - lastCallbackChangeMs > 2500.0)
+            {
+                audioStalled = true;
+                audioErrorText = juce::String::fromUTF8 ("音频设备已打开，但系统没有回调（无声音）");
+                if (auto* d = deviceManager.getCurrentAudioDevice()) audioDeviceName = d->getName();
+                writeAudioLog();
+            }
+        }
+        else { lastCallbackCount = cc; lastCallbackChangeMs = nowMs; }
+    }
+
+    const bool devOk = audioDeviceRunning();
+    if (devOk)
+    {
+        if (auto* d = deviceManager.getCurrentAudioDevice()) { audioDeviceName = d->getName(); if (d->getCurrentSampleRate() > 0.0) devSampleRate = d->getCurrentSampleRate(); }
+        if (fallbackPlaying && ! auditionActive)   // device appeared: hand the position over to the real player
+        {
+            play.setPosition ((juce::int64) std::llround (fallbackPos * proj.audio.sampleRate));
+            fallbackPlaying = false;
+            if (proj.audio.numSamples > 0) { updateLoopFromSelection(); play.play(); }
+        }
+    }
+    else
+    {
+        audioErrorText = audioErrorText.isNotEmpty() ? audioErrorText : juce::String::fromUTF8 ("未找到可用的音频输出设备");
+        if (play.isPlaying())                       // device disappeared while playing
+        {
+            fallbackPos = (double) play.getPosition() / std::max (1.0, proj.audio.sampleRate);
+            play.stop();
+            fallbackPlaying = true; fallbackLastMs = juce::Time::getMillisecondCounterHiRes();
+        }
+    }
+    tickFallbackPlayback();
     if (roll) roll->setPlayhead (playheadSeconds());
-    rend.setPrioritySample (play.getPosition());
+    rend.setPrioritySample (auditionActive ? (juce::int64) std::llround (playheadSeconds() * proj.audio.sampleRate) : play.getPosition());
+
+    // audition: finish one-shot notes at their end; stop looping auditions a moment after mouse-up
+    if (auditionActive)
+    {
+        const double now = juce::Time::getMillisecondCounterHiRes();
+        const juce::int64 at = (juce::int64) std::llround (playheadSeconds() * proj.audio.sampleRate);
+        const bool finished = ! auditionLoop && at >= auditionB;
+        if ((auditionHoldUntilMs > 0.0 && now > auditionHoldUntilMs) || finished) stopAudition();
+    }
 
     // analysis poll
     if (analysisBusy)
     {
-        if (busyIndeterminate)
-        {
-            busyValue += 0.015;
-            if (busyValue > 1.0) busyValue = 0.0;
-            busyBarValue = std::sin (busyValue * juce::MathConstants<double>::pi * 2.0) * 0.5 + 0.5;
-        }
-        else busyBarValue = analysisProgress.load();
+        busyBar.setProgress (analysisProgress.load(), busyIndeterminate);
+        if (busyIndeterminate) busyBar.repaint();
         if (analysisDone.load())
         {
             if (analysisThread.joinable()) analysisThread.join();
@@ -424,7 +750,7 @@ void MainComponent::timerCallback()
     }
     if (exportBusy)
     {
-        busyBarValue = exportProgress.load();
+        busyBar.setProgress (exportProgress.load(), false);
         if (exportDone.load()) pollExport();
     }
 
@@ -445,9 +771,11 @@ void MainComponent::timerCallback()
         st << juce::String::fromUTF8 ("   音符: ") << (int) proj.snapshot()->notes.size();
         const int sel = proj.countSelected();
         if (sel > 0) st << juce::String::fromUTF8 ("   已选: ") << sel;
-        if (play.isPlaying()) st << juce::String::fromUTF8 ("   ▶");
+        if (isPlaying()) st << juce::String::fromUTF8 ("   ▶");
     }
     else st = juce::String::fromUTF8 ("就绪。点击“打开干声”导入歌声音轨。");
+    st << juce::String::fromUTF8 ("   | 音频: ") << (audioDeviceRunning() ? audioDeviceDescription() : juce::String::fromUTF8 ("不可用 — 点击“音频设置”"));
+    statusLabel.setColour (juce::Label::textColourId, audioDeviceRunning() ? Col::textDim : juce::Colours::tomato);
     statusLabel.setText (st, juce::dontSendNotification);
     renderLabel.setText (renderStatusText(), juce::dontSendNotification);
 }
@@ -467,7 +795,7 @@ void MainComponent::refreshToolbarState()
     vibSlider.setEnabled (sel > 0 && ! busy);
     driftSlider.setEnabled (sel > 0 && ! busy);
     snapToggle.setEnabled (! busy);
-    playBtn.setButtonText (play.isPlaying() ? juce::String::fromUTF8 ("停止") : juce::String::fromUTF8 ("播放"));
+    playBtn.setButtonText (isPlaying() ? juce::String::fromUTF8 ("停止") : juce::String::fromUTF8 ("播放"));
     snapToggle.setToggleState (proj.snapEnabled, juce::dontSendNotification);
 }
 
@@ -519,9 +847,8 @@ void MainComponent::setBusy (const juce::String& text, bool indeterminate)
 {
     busy = true;
     busyIndeterminate = indeterminate;
-    busyValue = 0.0;
     busyText.setText (text, juce::dontSendNotification);
-    busyBarValue = 0.0;
+    busyBar.setProgress (0.0, indeterminate);
     busyOverlay.setVisible (true);
     busyOverlay.toFront (true);
     refreshToolbarState();
@@ -547,6 +874,8 @@ void MainComponent::doOpen()
 
 void MainComponent::loadFile (const juce::File& file)
 {
+    stopAudition();
+    fallbackPlaying = false;
     play.stop();
     rend.stop();
     lastDir = file.getParentDirectory();
@@ -596,6 +925,8 @@ void MainComponent::loadFile (const juce::File& file)
 void MainComponent::startAnalysis (bool harvest)
 {
     if (proj.audio.numSamples <= 0 || analysisBusy) return;
+    stopAudition();
+    fallbackPlaying = false;
     play.stop();
     rend.stop();
     analysisCancel.store (false);
@@ -647,6 +978,7 @@ void MainComponent::finalizeAnalysis()
 void MainComponent::doDetect()
 {
     if (busy || proj.audio.numSamples <= 0) return;
+    stopAudition();
     if (proj.track.frameCount() == 0) { startAnalysis (harvestQuality); return; }
     proj.pushUndo();
     proj.detectNotes();
@@ -763,6 +1095,7 @@ static void diffRange (const std::vector<Note>& a, const std::vector<Note>& b, d
 void MainComponent::undoEdit()
 {
     if (busy) return;
+    stopAudition();
     auto before = proj.snapshotMutable();
     if (! proj.undo()) return;
     auto after = proj.snapshotMutable();
@@ -777,6 +1110,7 @@ void MainComponent::undoEdit()
 void MainComponent::redoEdit()
 {
     if (busy) return;
+    stopAudition();
     auto before = proj.snapshotMutable();
     if (! proj.redo()) return;
     auto after = proj.snapshotMutable();
@@ -791,7 +1125,7 @@ void MainComponent::redoEdit()
 void MainComponent::showHelp()
 {
     const auto msg =
-        juce::String::fromUTF8 ("音高修复工具 Vocal Pitch Editor 1.0\n\n" "基本流程\n" "  1. 打开干声（WAV/MP3/FLAC/AIFF）→ 自动分析音高并检测音符\n" "  2. 在钢琴卷帘上点击 / 框选音符\n" "  3. 上下拖动音符改音高（吸附半音/音阶；按住 Alt 自由微调音分）\n" "  4. 拖动音符左右边缘改变起止时间；双击音符还原音高\n" "  5. 导出 WAV 或 FLAC\n\n" "鼠标\n" "  上下拖动音符体 = 改变音高      左右边缘 = 调整长度\n" "  空白处拖动 = 框选             Ctrl/Shift 点选 = 加选 / 切换\n" "  点击标尺 = 定位播放头          Ctrl+滚轮 = 横向缩放\n" "  滚轮 = 垂直滚动               Shift+滚轮 = 横向滚动    Alt+滚轮 = 垂直缩放\n" "  右键音符 = 菜单（分割/合并/删除/颤音设置）\n\n" "键盘\n" "  空格 播放/停止      Delete 删除       Ctrl+Z / Ctrl+Y 撤销/重做\n" "  S 在播放头分割     M 合并            R 还原音高     F 适应窗口\n" "  ↑ / ↓ 选中音符升高/降低一个半音     ← / → 播放头前后 1 秒\n" "  Ctrl+A 全选        Ctrl+C / Ctrl+V 复制 / 粘贴\n\n" "提示：颤音保留 100% = 保留原始颤音；0% = 完全拉直。\n" "音高漂移修正用于只消除缓慢跑调、保留颤音。");
+        (juce::String::fromUTF8 ("弦修音（XianXiuYin） ") + vpe::versionString() + juce::String::fromUTF8 ("\n\n" "基本流程\n" "  1. 打开干声（WAV/MP3/FLAC/AIFF）→ 自动分析音高并检测音符\n" "  2. 在钢琴卷帘上点击 / 框选音符\n" "  3. 上下拖动音符改音高（吸附半音/音阶；按住 Alt 自由微调音分）\n" "  4. 拖动音符左右边缘改变起止时间；双击音符还原音高\n" "  5. 导出 WAV / FLAC / MP3\n\n" "试听\n" "  点击音符 = 试听该音符；拖动音符时持续试听，松手后还会继续 1.2 秒\n" "  空格 = 播放/停止；Esc = 停止试听\n" "  工具栏“音频设置”= 选择输出设备、播放测试音\n\n" "鼠标\n" "  上下拖动音符体 = 改变音高      左右边缘 = 调整长度\n" "  空白处拖动 = 框选             Ctrl/Shift 点选 = 加选 / 切换\n" "  点击标尺 = 定位播放头          Ctrl+滚轮 = 横向缩放\n" "  滚轮 = 垂直滚动               Shift+滚轮 = 横向滚动    Alt+滚轮 = 垂直缩放\n" "  右键音符 = 菜单（分割/合并/删除/颤音设置）\n\n" "键盘\n" "  空格 播放/停止      Delete 删除       Ctrl+Z / Ctrl+Y 撤销/重做\n" "  S 在播放头分割     M 合并            R 还原音高     F 适应窗口\n" "  ↑ / ↓ 选中音符升高/降低一个半音     ← / → 播放头前后 1 秒\n" "  Ctrl+A 全选        Ctrl+C / Ctrl+V 复制 / 粘贴\n\n" "提示：颤音保留 100% = 保留原始颤音；0% = 完全拉直。\n" "音高漂移修正用于只消除缓慢跑调、保留颤音。"));
     juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, juce::String::fromUTF8 ("帮助 / 快捷键"), msg);
 }
 
@@ -913,18 +1247,60 @@ void MainComponent::selftestEditAndExport (const juce::File& out)
     }
     // also exercise split/merge on a copy of the model
     fprintf (stderr, "[VPE] selftest %s\n", selftestLog.toRawUTF8());
+    // audition smoke test: start a note preview and verify the playhead actually advances
+    // (works through the timer fallback when no audio device is available, as in CI)
+    {
+        auto ns = proj.snapshot();
+        if (! ns->notes.empty())
+        {
+            const double s0 = ns->notes.front().start;
+            auditionBegin (ns->notes.front(), true);
+            juce::Component::SafePointer<MainComponent> safe (this);
+            juce::Timer::callAfterDelay (900, [safe, s0, out]
+            {
+                if (auto* c = safe.getComponent())
+                {
+                    const bool adv = c->playheadSeconds() > s0 + 0.15;
+                    fprintf (stderr, "[VPE] SELFTEST audition advanced=%d pos=%.2f\n", (int) adv, c->playheadSeconds());
+                    c->stopAudition();
+                    c->startExport (out);
+                }
+            });
+            return;
+        }
+    }
     startExport (out);
 }
 
 // ---------------------------------------------------------------------------
 void MainComponent::prepareToPlay (int, double sampleRate)
 {
+    devSampleRate = sampleRate > 0.0 ? sampleRate : 44100.0;
     play.prepareToPlay (0, sampleRate);
 }
 
 void MainComponent::getNextAudioBlock (const juce::AudioSourceChannelInfo& info)
 {
+    callbackCount.fetch_add (1);
     play.getNextAudioBlock (info);
+
+    // short test tone for the audio-settings dialog
+    int rem = toneSamplesLeft.load();
+    if (rem > 0)
+    {
+        const int n = std::min (rem, info.numSamples);
+        const int total = std::max (1, (int) std::lround (devSampleRate));
+        for (int i = 0; i < n; ++i)
+        {
+            const float env = std::min (1.0f, std::min ((float) (rem - i) / (float) (devSampleRate * 0.05), (float) i / (float) (devSampleRate * 0.01)));
+            const float v = (float) (std::sin (tonePhase) * 0.2 * env);
+            tonePhase += 2.0 * juce::MathConstants<double>::pi * 440.0 / devSampleRate;
+            for (int c = 0; c < info.buffer->getNumChannels(); ++c)
+                info.buffer->addSample (c, info.startSample + i, v);
+        }
+        (void) total;
+        toneSamplesLeft.store (rem - n);
+    }
 }
 
 void MainComponent::releaseResources() { play.releaseResources(); }

@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
-project(VocalPitchEditor VERSION 1.0.0 LANGUAGES C CXX)
+project(VocalPitchEditor VERSION 26.12.18 LANGUAGES C CXX)
+set(VPE_VERSION_STRING "v261218A" CACHE STRING "Display version (release date YYMMDD + letter)")
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -72,9 +73,12 @@ if(VPE_BUILD_TESTS)
 endif()
 
 # ---------------------------------------------------------------- GUI application
+if(MSVC)
+    add_compile_options(/utf-8)
+endif()
 juce_add_gui_app(VocalPitchEditor
-    PRODUCT_NAME "VocalPitchEditor"
-    COMPANY_NAME "VocalPitchEditor"
+    PRODUCT_NAME "XianXiuYin"
+    COMPANY_NAME "Lyra Studio"
     VERSION ${PROJECT_VERSION})
 
 set(VPE_UI_SOURCES
@@ -87,6 +91,7 @@ set(VPE_UI_SOURCES
 target_sources(VocalPitchEditor PRIVATE ${VPE_CORE_SOURCES} ${VPE_UI_SOURCES} Source/Mp3Export.cpp)
 
 target_compile_definitions(VocalPitchEditor PRIVATE
+    VPE_VERSION_STRING="${VPE_VERSION_STRING}"
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0
     JUCE_MODAL_LOOPS_PERMITTED=1

@@ -45,6 +45,8 @@ private:
     int visibleRows() const;
 
     void refreshSnapshot();
+    void updateAuditionFromSnapshot();
+    int auditionNoteId = -1;
     std::shared_ptr<NoteSet> snap;
     std::shared_ptr<const std::vector<double>> curve;
     uint64_t snapVersion = 0, curveVersion = 0;
