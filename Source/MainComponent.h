@@ -6,6 +6,8 @@
 #include "ChunkPlayer.h"
 #include "AppLookAndFeel.h"
 #include "Version.h"
+#include "ProjectFile.h"
+#include <functional>
 #include <atomic>
 #include <thread>
 
@@ -70,6 +72,18 @@ public:
     void doResetPitch();
     void doSelectAll();
     void doOpen();
+    void doOpenProject();
+    void doSave();
+    void doSaveAs();
+    void doSaveAsAt (const juce::File& f);
+    bool saveToFile (const juce::File& f, bool autosave, juce::String& err);
+    bool loadProjectFrom (const juce::File& f, const juce::File& sourceForAutosave, bool fromAutosave);
+    void autosaveNow (bool force);
+    bool hasUnsavedChanges() const { return dirty; }
+    juce::String selftestProjectLog;
+    juce::File getProjectFile() const { return projectFile; }
+    // close request from the window: offers to save; calls onProceed (message thread) when the app may quit
+    void requestClose (std::function<void()> onProceed);
     void doExport();
     void doDetect();
     void doFit();
@@ -108,6 +122,12 @@ private:
     void setBusy (const juce::String& text, bool indeterminate);
     void initAudioDevice();
     void writeAudioLog();
+    void appendAudioEvent (const juce::String& e);
+    juce::String audioEvents;
+    juce::AudioIODevice* lastSetupDevice = nullptr;
+    double lastSetupSr = 0.0, lastSetupDesiredSr = -1.0;
+    int lastSetupBuf = 0;
+    double lastStatsLogMs = 0.0;
     void tickFallbackPlayback();
     juce::String audioDeviceDescription() const;
     void hideBusy();
@@ -115,6 +135,19 @@ private:
     int countSelectedSafe();
     void pushAllReset();
     void setDefaultFonts();
+    void markDirty();
+    void clearDirty();
+    void updateWindowTitle();
+    ProjectViewState collectViewState() const;
+    juce::File autosaveTarget() const;
+    void applyDeviceSetup (double desiredSampleRate, int minBufferSize);
+    void openDeviceSettingsAsync (std::function<void()> after = {});
+    void checkAutosaveRecovery (const juce::File& projectFile);
+    void checkUnsavedAutosave();
+    void offerAutosave (const juce::File& autoF, const juce::File& target);
+    std::function<void()> pendingQuitAfterSave;
+    void loadProjectInternal (const juce::File& f, const juce::File& sourceForAutosave);
+    void refreshControlsFromProject();
 
     Project proj;
     ChunkRenderer rend;
@@ -123,11 +156,18 @@ private:
     std::unique_ptr<PianoRoll> roll;
     std::unique_ptr<juce::FileChooser> chooser;
     juce::File lastDir;
+    juce::File projectFile;               // current .vpe (empty until first save)
+    juce::File lastAutosave;              // autosave written for the current project
+    bool dirty = false;
+    double lastEditMs = 0.0, lastAutosaveMs = 0.0;
+    ProjectFileMeta fileMeta;
+    juce::String statusNote;              // transient note shown in the status bar
+    double statusNoteUntilMs = 0.0;
 
     // controls
     juce::Label titleLabel, statusLabel, renderLabel, infoTitle, infoLabel, infoSub, startLbl, endLbl, shiftLbl;
     juce::Label vibLbl, driftLbl, transLbl, sensLbl, rootLbl, scaleLbl, qualityLbl;
-    juce::TextButton openBtn, exportBtn, undoBtn, redoBtn, playBtn, loopBtn, detectBtn, fitBtn, helpBtn, selectAllBtn, resetAllBtn, aboutBtn, audioBtn;
+    juce::TextButton saveBtn, saveAsBtn, openBtn, exportBtn, undoBtn, redoBtn, playBtn, loopBtn, detectBtn, fitBtn, helpBtn, selectAllBtn, resetAllBtn, aboutBtn, audioBtn;
     juce::TextButton splitBtn, mergeBtn, delBtn, resetPitchBtn, scaleSnapBtn;
     juce::ComboBox qualityCombo, rootCombo, scaleCombo;
     juce::ToggleButton snapToggle;

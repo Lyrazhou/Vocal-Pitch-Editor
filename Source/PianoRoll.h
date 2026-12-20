@@ -1,6 +1,7 @@
 #pragma once
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "Project.h"
+#include "ProjectFile.h"
 
 namespace vpe
 {
@@ -17,6 +18,9 @@ public:
     void ensurePlayheadVisible();
     void setPlayhead (double seconds);
     void refreshFromProject();
+    // project file: view position / zoom (re-applied after loading a .vpe)
+    ProjectViewState getViewState() const;
+    void setViewState (const ProjectViewState& v);
     void splitAtTime (double t);
     void refreshSnapshotPublic() { refreshSnapshot(); }
     double minStartOfSelected() const;

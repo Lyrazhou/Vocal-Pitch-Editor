@@ -108,6 +108,28 @@ void PianoRoll::setPlayhead (double seconds)
     }
 }
 
+ProjectViewState PianoRoll::getViewState() const
+{
+    ProjectViewState v;
+    v.viewT0 = viewT0;
+    v.pxPerSec = pxPerSec;
+    v.topMidi = topMidi;
+    v.pxPerSemitone = pxPerSemitone;
+    v.playhead = playhead;
+    return v;
+}
+
+void PianoRoll::setViewState (const ProjectViewState& v)
+{
+    pxPerSec = std::clamp (v.pxPerSec, 6.0, 5000.0);
+    topMidi = std::clamp (v.topMidi, 12, 127);
+    pxPerSemitone = std::clamp (v.pxPerSemitone, 4, 80);
+    viewT0 = std::max (0.0, v.viewT0);
+    refreshSnapshot();
+    updateScrollBar();
+    repaint();
+}
+
 void PianoRoll::ensurePlayheadVisible() { setPlayhead (owner.playheadSeconds()); }
 
 void PianoRoll::refreshFromProject()

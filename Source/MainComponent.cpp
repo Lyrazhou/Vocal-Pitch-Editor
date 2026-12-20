@@ -1,4 +1,5 @@
 #include "MainComponent.h"
+#include "UiFont.h"
 #include "PianoRoll.h"
 #include "Mp3Export.h"
 #include "Theme.h"
@@ -6,6 +7,7 @@
 #include <cmath>
 #include <set>
 #include <map>
+#include <cstring>
 
 namespace vpe
 {
@@ -56,10 +58,7 @@ void BusyBarComponent::paint (juce::Graphics& g)
     }
 }
 
-static juce::Font mkFont (float size, bool bold = false)
-{
-    return juce::Font (size, bold ? juce::Font::bold : juce::Font::plain);
-}
+static juce::Font mkFont (float size, bool bold = false) { return vpe::uiFont (size, bold); }
 
 static void setupLabel (juce::Label& l, float size, juce::Colour c = Col::text, bool bold = false)
 {
@@ -85,12 +84,21 @@ MainComponent::MainComponent (const juce::String& initialFile)
     roll = std::make_unique<PianoRoll> (*this);
     addAndMakeVisible (*roll);
     setSize (1400, 900);
+    // v261218A never bound the renderer to the player -> the app played silence
+    play.setRenderer (&rend);
     initAudioDevice();
     startTimerHz (30);
+    lastAutosaveMs = juce::Time::getMillisecondCounterHiRes();
+    updateWindowTitle();
     lastDir = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory);
     refreshInspector();
     refreshToolbarState();
-    if (initialFile.isNotEmpty()) juce::MessageManager::callAsync ([this, initialFile] { loadFile (juce::File (initialFile)); });
+    if (initialFile.isNotEmpty()) juce::MessageManager::callAsync ([this, initialFile]
+    {
+        const juce::File f (initialFile);
+        if (isProjectFile (f) || hasProjectMagic (f)) loadProjectInternal (f, f);
+        else loadFile (f);
+    });
     if (! audioDeviceRunning() && ! suppressAudioAlert)
         juce::MessageManager::callAsync ([this]
         {
@@ -111,15 +119,7 @@ MainComponent::~MainComponent()
     juce::LookAndFeel::setDefaultLookAndFeel (nullptr);
 }
 
-void MainComponent::setDefaultFonts()
-{
-    const auto names = juce::Font::findAllTypefaceNames();
-    for (auto* cand : { "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC",
-                        "WenQuanYi Zen Hei", "SimHei", "PingFang SC", "DejaVu Sans" })
-    {
-        if (names.contains (cand)) { juce::LookAndFeel::getDefaultLookAndFeel().setDefaultSansSerifTypefaceName (cand); break; }
-    }
-}
+void MainComponent::setDefaultFonts() { vpe::initUiFonts(); }
 
 void MainComponent::buildControls()
 {
@@ -128,7 +128,9 @@ void MainComponent::buildControls()
     titleLabel.setText (vpe::titleWithVersion(), juce::dontSendNotification);
     addAndMakeVisible (titleLabel);
 
-    setupButton (openBtn, juce::String::fromUTF8 ("打开干声"), juce::String::fromUTF8 ("打开歌声音轨 (WAV / MP3 / FLAC / AIFF / OGG)"));
+    setupButton (openBtn, juce::String::fromUTF8 ("打开"), juce::String::fromUTF8 ("打开歌声音轨（WAV / MP3 / FLAC / AIFF / OGG）或弦修音工程 (.vpe)   Ctrl+O"));
+    setupButton (saveBtn, juce::String::fromUTF8 ("保存"), juce::String::fromUTF8 ("保存工程 (.vpe，含音频与全部编辑)   Ctrl+S"));
+    setupButton (saveAsBtn, juce::String::fromUTF8 ("另存为"), juce::String::fromUTF8 ("工程另存为新文件   Ctrl+Shift+S"));
     setupButton (exportBtn, juce::String::fromUTF8 ("导出"), juce::String::fromUTF8 ("导出处理后的音频 (WAV / FLAC / MP3)"));
     setupButton (undoBtn, juce::String::fromUTF8 ("撤销"), juce::String::fromUTF8 ("撤销 (Ctrl+Z)"));
     setupButton (redoBtn, juce::String::fromUTF8 ("重做"), juce::String::fromUTF8 ("重做 (Ctrl+Y)"));
@@ -140,11 +142,13 @@ void MainComponent::buildControls()
     setupButton (helpBtn, juce::String::fromUTF8 ("帮助"), juce::String::fromUTF8 ("快捷键和说明"));
     setupButton (audioBtn, juce::String::fromUTF8 ("音频设置"), juce::String::fromUTF8 ("选择音频输出设备、测试扬声器"));
     setupButton (aboutBtn, juce::String::fromUTF8 ("关于"), juce::String::fromUTF8 ("版本与版权信息"));
-    for (auto* b : { &openBtn, &exportBtn, &undoBtn, &redoBtn, &playBtn, &loopBtn, &selectAllBtn, &resetAllBtn, &fitBtn, &audioBtn, &aboutBtn, &helpBtn })
+    for (auto* b : { &saveBtn, &saveAsBtn, &openBtn, &exportBtn, &undoBtn, &redoBtn, &playBtn, &loopBtn, &selectAllBtn, &resetAllBtn, &fitBtn, &audioBtn, &aboutBtn, &helpBtn })
         addAndMakeVisible (*b);
     loopBtn.setClickingTogglesState (true);
 
     openBtn.onClick = [this] { doOpen(); };
+    saveBtn.onClick = [this] { doSave(); };
+    saveAsBtn.onClick = [this] { doSaveAs(); };
     exportBtn.onClick = [this] { doExport(); };
     undoBtn.onClick = [this] { undoEdit(); };
     redoBtn.onClick = [this] { redoEdit(); };
@@ -313,7 +317,7 @@ void MainComponent::buildControls()
 
     setupLabel (statusLabel, 13, Col::textDim);
     setupLabel (renderLabel, 13, Col::accent);
-    statusLabel.setText (juce::String::fromUTF8 ("就绪。点击“打开干声”导入歌声音轨。"), juce::dontSendNotification);
+    statusLabel.setText (juce::String::fromUTF8 ("就绪。点击“打开”导入歌声音轨或 .vpe 工程。"), juce::dontSendNotification);
     addAndMakeVisible (statusLabel);
     addAndMakeVisible (renderLabel);
 }
@@ -331,7 +335,7 @@ void MainComponent::resized()
 
     titleLabel.setBounds (top.removeFromLeft (200));
     auto place = [&top] (juce::Component& c, int w) { c.setBounds (top.removeFromLeft (w)); top.removeFromLeft (6); };
-    place (openBtn, 80); place (exportBtn, 56); place (undoBtn, 56); place (redoBtn, 56);
+    place (openBtn, 56); place (saveBtn, 56); place (saveAsBtn, 68); place (exportBtn, 56); place (undoBtn, 56); place (redoBtn, 56);
     top.removeFromLeft (10);
     place (playBtn, 64); place (loopBtn, 56);
     top.removeFromLeft (10);
@@ -385,6 +389,11 @@ bool MainComponent::keyPressed (const juce::KeyPress& k)
 {
     // keys reach the focused component first; unhandled ones bubble up to here
     if (k.getKeyCode() == juce::KeyPress::escapeKey) { stopAudition(); return true; }
+    const int raw = k.getKeyCode();
+    const int code = (raw >= 'a' && raw <= 'z') ? raw - 32 : raw;
+    const bool ctrl = k.getModifiers().isCtrlDown() || k.getModifiers().isCommandDown();
+    if (ctrl && code == 'S') { if (k.getModifiers().isShiftDown()) doSaveAs(); else doSave(); return true; }
+    if (ctrl && code == 'O') { doOpen(); return true; }
     return roll ? roll->keyPressed (k) : false;
 }
 
@@ -505,9 +514,58 @@ void MainComponent::initAudioDevice()
     {
         audioDeviceName = d->getName();
         devSampleRate = d->getCurrentSampleRate() > 0.0 ? d->getCurrentSampleRate() : 44100.0;
+        appendAudioEvent ("opened " + audioDeviceDescription());
+        applyDeviceSetup (0.0, 1024);
     }
-    else audioErrorText = juce::String::fromUTF8 ("未找到可用的音频输出设备");
+    else { audioErrorText = juce::String::fromUTF8 ("未找到可用的音频输出设备"); appendAudioEvent ("no output device found"); }
     writeAudioLog();
+}
+
+// Picks a sane buffer size (>= minBufferSize) and, when the device offers the
+// requested sample rate exactly, opens it at that rate so no resampling is needed.
+void MainComponent::applyDeviceSetup (double desiredSampleRate, int minBufferSize)
+{
+    auto* dev = deviceManager.getCurrentAudioDevice();
+    if (! dev) return;
+    if (dev == lastSetupDevice && std::abs (dev->getCurrentSampleRate() - lastSetupSr) < 0.5
+        && dev->getCurrentBufferSizeSamples() == lastSetupBuf
+        && std::abs (desiredSampleRate - lastSetupDesiredSr) < 0.5)
+        return;                                    // already applied / device ignores the request
+    auto setup = deviceManager.getAudioDeviceSetup();
+    bool changed = false;
+    juce::String what;
+    if (desiredSampleRate > 0.0)
+    {
+        for (double r : dev->getAvailableSampleRates())
+            if (std::abs (r - desiredSampleRate) < 0.5 && std::abs (setup.sampleRate - r) > 0.5)
+            { setup.sampleRate = r; changed = true; what << "sr->" << r << " "; }
+    }
+    const auto bufs = dev->getAvailableBufferSizes();
+    if (! bufs.isEmpty())
+    {
+        int pick = -1;
+        for (int b : bufs) if (b >= minBufferSize && (pick < 0 || b < pick)) pick = b;
+        if (pick < 0) pick = *std::max_element (bufs.begin(), bufs.end());
+        if (pick > 0 && pick != setup.bufferSize) { setup.bufferSize = pick; changed = true; what << "buffer->" << pick; }
+    }
+    if (changed)
+    {
+        const auto err = deviceManager.setAudioDeviceSetup (setup, true);
+        appendAudioEvent ("device setup " + what.trim() + (err.isEmpty() ? juce::String() : " (error: " + err + ")"));
+    }
+    dev = deviceManager.getCurrentAudioDevice();
+    lastSetupDevice = dev;
+    lastSetupSr = dev ? dev->getCurrentSampleRate() : 0.0;
+    lastSetupBuf = dev ? dev->getCurrentBufferSizeSamples() : 0;
+    lastSetupDesiredSr = desiredSampleRate;
+    if (dev && dev->getCurrentSampleRate() > 0.0) devSampleRate = dev->getCurrentSampleRate();
+    writeAudioLog();
+}
+
+void MainComponent::appendAudioEvent (const juce::String& e)
+{
+    audioEvents << juce::Time::getCurrentTime().toString (false, true).substring (12) << "  " << e << "\n";
+    if (audioEvents.length() > 4000) audioEvents = audioEvents.substring (audioEvents.length() - 3000);
 }
 
 juce::String MainComponent::audioDeviceDescription() const
@@ -521,31 +579,101 @@ juce::String MainComponent::audioDeviceDescription() const
 void MainComponent::writeAudioLog()
 {
     juce::String log;
-    log << "XianXiuYin " << vpe::versionString() << "\n"
+    log << "XianXiuYin " << vpe::versionString() << "  audio diagnostics\n"
         << "date: " << juce::Time::getCurrentTime().toString (true, true) << "\n"
+        << "OS: " << juce::SystemStats::getOperatingSystemName() << "\n"
         << "device types:\n";
     for (auto* t : deviceManager.getAvailableDeviceTypes())
         if (t != nullptr) log << "  - " << t->getTypeName() << "\n";
     if (auto* d = deviceManager.getCurrentAudioDevice())
-        log << "opened: " << d->getName() << "  sr=" << d->getCurrentSampleRate()
-            << "  buffer=" << d->getCurrentBufferSizeSamples() << "  outs=" << d->getActiveOutputChannels().countNumberOfSetBits() << "\n";
+    {
+        juce::String rates, bufs;
+        for (double r : d->getAvailableSampleRates()) rates << r << " ";
+        for (int b : d->getAvailableBufferSizes()) bufs << b << " ";
+        log << "opened: " << d->getTypeName() << " / " << d->getName() << "  sr=" << d->getCurrentSampleRate()
+            << "  buffer=" << d->getCurrentBufferSizeSamples() << "  outs=" << d->getActiveOutputChannels().countNumberOfSetBits() << "\n"
+            << "  available rates: " << rates.trim() << "\n"
+            << "  available buffers: " << bufs.trim() << "\n";
+    }
     else
         log << "opened: NONE  (" << audioErrorText << ")\n";
-    log << "callbacks so far: " << (juce::int64) callbackCount.load() << (audioStalled ? "  (CALLBACK STALLED)" : "") << "\n"
-        << "OS: " << juce::SystemStats::getOperatingSystemName() << "\n";
+    log << "callbacks so far: " << (juce::int64) callbackCount.load() << (audioStalled ? "  (CALLBACK STALLED)" : "") << "\n";
+    if (proj.audio.numSamples > 0)
+    {
+        const int total = rend.numChunks(), done = rend.renderedCount();
+        const float pk = play.getPeak();
+        log << "file: " << proj.title << "  " << proj.audio.sampleRate << " Hz  " << proj.audio.numChannels << " ch  "
+            << juce::String (proj.duration(), 2) << " s\n"
+            << "player: renderer=" << (play.getRenderer() ? "bound" : "MISSING") << "  ratio=" << juce::String (play.getResampleRatio(), 5)
+            << "  srcSr=" << play.getSourceSampleRate() << "  devSr=" << play.getDeviceSampleRate() << "\n"
+            << "renderer: " << done << "/" << total << " chunks, workers busy=" << rend.busyWorkers() << "\n"
+            << "playback: playing=" << (int) play.isPlaying() << "  mixedBlocks=" << (juce::int64) play.getMixedBlocks()
+            << "  starvedBlocks=" << (juce::int64) play.getStarvedBlocks() << "  underrunSamples=" << (juce::int64) play.getUnderrunSamples()
+            << "  peak=" << (pk > 0.0f ? juce::String (juce::Decibels::gainToDecibels (pk), 1) : juce::String ("-inf")) << " dBFS\n";
+    }
+    log << "events:\n" << audioEvents;
     const auto f = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("XianXiuYin_audio_log.txt");
     f.replaceWithText (log);
 }
 
+namespace
+{
+// live output level of the player + renderer state, shown in the audio settings dialog
+class AudioDiagPanel : public juce::Component, private juce::Timer
+{
+public:
+    explicit AudioDiagPanel (MainComponent& o) : safe (&o) { startTimerHz (20); }
+    void setInfo (const juce::String& t) { info = t; }
+    void paint (juce::Graphics& g) override
+    {
+        auto b = getLocalBounds().reduced (4, 6);
+        g.setColour (Col::textDim);
+        g.setFont (vpe::uiFont (12.0f));
+        g.drawText (info, b.removeFromTop (18), juce::Justification::centredLeft);
+        auto meter = b.removeFromTop (16).reduced (0, 3);
+        g.setColour (Col::line);
+        g.fillRoundedRectangle (meter.toFloat(), 4.0f);
+        const float db = juce::Decibels::gainToDecibels (level, -60.0f);
+        const float f = juce::jlimit (0.0f, 1.0f, (db + 60.0f) / 60.0f);
+        if (f > 0.001f)
+        {
+            g.setColour (level > 0.98f ? juce::Colours::tomato : Col::accent);
+            g.fillRoundedRectangle (meter.withWidth (std::max (6, (int) (meter.getWidth() * f))).toFloat(), 4.0f);
+        }
+        g.setColour (Col::textDim);
+        g.drawText (db <= -59.0f ? juce::String ("-inf dB") : juce::String (db, 1) + " dB", meter, juce::Justification::centredRight);
+    }
+private:
+    void timerCallback() override
+    {
+        if (auto* o = safe.getComponent()) level = std::max (o->player().getPeak(), level * 0.85f);
+        else { stopTimer(); return; }
+        repaint();
+    }
+    juce::Component::SafePointer<MainComponent> safe;
+    float level = 0.0f;
+    juce::String info;
+};
+} // namespace
+
 void MainComponent::showAudioSettings()
 {
     auto* selector = new juce::AudioDeviceSelectorComponent (deviceManager, 0, 0, 1, 2, false, false, true, false);
-    selector->setSize (560, 300);
+    selector->setSize (560, 292);
     auto* content = new juce::Component();
-    content->setSize (560, 336);
+    content->setSize (560, 400);
     content->addAndMakeVisible (selector);
+    auto* diag = new AudioDiagPanel (*this);
+    diag->setInfo (juce::String::fromUTF8 ("音符播放输出电平（播放或点击音符时应有读数）："));
+    diag->setBounds (4, 296, 552, 44);
+    content->addAndMakeVisible (diag);
+    auto* note = new juce::Label ({}, juce::String::fromUTF8 ("提示：测试音有声但音符无声时，请把 %TEMP%\\XianXiuYin_audio_log.txt 发给作者。"));
+    note->setFont (vpe::uiFont (12.0f));
+    note->setColour (juce::Label::textColourId, Col::textDim);
+    note->setBounds (8, 342, 544, 20);
+    content->addAndMakeVisible (note);
     auto* testBtn = new juce::TextButton (juce::String::fromUTF8 ("播放测试音 (1 秒)"));
-    testBtn->setBounds (360, 306, 190, 26);
+    testBtn->setBounds (360, 366, 190, 26);
     content->addAndMakeVisible (testBtn);
     auto* safe = new juce::Component::SafePointer<MainComponent> (this);
     testBtn->onClick = [safe] { if (auto* c = safe->getComponent()) c->startTestTone(); };
@@ -558,10 +686,12 @@ void MainComponent::showAudioSettings()
     o.resizable = false;
     o.componentToCentreAround = this;
     o.launchAsync();
+    lastSetupDevice = nullptr;                     // the dialog may have changed the device: re-apply our setup
 }
 
 void MainComponent::startTestTone()
 {
+    appendAudioEvent ("test tone 440 Hz");
     if (! audioDeviceRunning()) { juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, juce::String::fromUTF8 ("音频输出"), audioDeviceDescription()); return; }
     tonePhase = 0.0;
     toneSamplesLeft.store ((int) std::lround (devSampleRate * 1.0));
@@ -724,8 +854,19 @@ void MainComponent::timerCallback()
             fallbackPlaying = true; fallbackLastMs = juce::Time::getMillisecondCounterHiRes();
         }
     }
+    // keep our buffer-size / sample-rate choice when the device was (re)opened elsewhere
+    if (deviceManager.getCurrentAudioDevice() != lastSetupDevice)
+        applyDeviceSetup (proj.audio.numSamples > 0 ? proj.audio.sampleRate : 0.0, 1024);
+
     tickFallbackPlayback();
     if (roll) roll->setPlayhead (playheadSeconds());
+
+    // periodic diagnostics + auto-save (every 5 min when there are changes)
+    {
+        const double nowMs = juce::Time::getMillisecondCounterHiRes();
+        if (nowMs - lastStatsLogMs > 2000.0) { lastStatsLogMs = nowMs; writeAudioLog(); }
+        if (nowMs - lastAutosaveMs > 5.0 * 60.0 * 1000.0) autosaveNow (false);
+    }
     rend.setPrioritySample (auditionActive ? (juce::int64) std::llround (playheadSeconds() * proj.audio.sampleRate) : play.getPosition());
 
     // audition: finish one-shot notes at their end; stop looping auditions a moment after mouse-up
@@ -771,9 +912,11 @@ void MainComponent::timerCallback()
         st << juce::String::fromUTF8 ("   音符: ") << (int) proj.snapshot()->notes.size();
         const int sel = proj.countSelected();
         if (sel > 0) st << juce::String::fromUTF8 ("   已选: ") << sel;
-        if (isPlaying()) st << juce::String::fromUTF8 ("   ▶");
+        if (isPlaying()) st << juce::String::fromUTF8 ("   [播放中]");
+        const double now = juce::Time::getMillisecondCounterHiRes();
+        if (statusNote.isNotEmpty() && now < statusNoteUntilMs) st << "   | " << statusNote;
     }
-    else st = juce::String::fromUTF8 ("就绪。点击“打开干声”导入歌声音轨。");
+    else st = juce::String::fromUTF8 ("就绪。点击“打开”导入歌声音轨或 .vpe 工程。");
     st << juce::String::fromUTF8 ("   | 音频: ") << (audioDeviceRunning() ? audioDeviceDescription() : juce::String::fromUTF8 ("不可用 — 点击“音频设置”"));
     statusLabel.setColour (juce::Label::textColourId, audioDeviceRunning() ? Col::textDim : juce::Colours::tomato);
     statusLabel.setText (st, juce::dontSendNotification);
@@ -783,7 +926,7 @@ void MainComponent::timerCallback()
 void MainComponent::refreshToolbarState()
 {
     const bool loaded = proj.audio.numSamples > 0 && ! busy;
-    for (auto* b : { &exportBtn, &playBtn, &detectBtn, &selectAllBtn, &resetAllBtn, &fitBtn }) b->setEnabled (loaded);
+    for (auto* b : { &exportBtn, &saveBtn, &saveAsBtn, &playBtn, &detectBtn, &selectAllBtn, &resetAllBtn, &fitBtn }) b->setEnabled (loaded);
     undoBtn.setEnabled (proj.canUndo() && ! busy);
     redoBtn.setEnabled (proj.canRedo() && ! busy);
     const int sel = proj.countSelected();
@@ -840,7 +983,7 @@ void MainComponent::refreshTargetAndRenderer (double t0, double t1)
     rend.setNotes (ns, tgt, t0, t1);
 }
 
-void MainComponent::notifyEdited (double t0, double t1) { refreshTargetAndRenderer (t0, t1); }
+void MainComponent::notifyEdited (double t0, double t1) { refreshTargetAndRenderer (t0, t1); markDirty(); }
 
 // ---------------------------------------------------------------------------
 void MainComponent::setBusy (const juce::String& text, bool indeterminate)
@@ -861,15 +1004,313 @@ void MainComponent::hideBusy()
     refreshToolbarState();
 }
 
+static juce::String openFilters()
+{
+    return juce::String::fromUTF8 ("歌声音轨 (*.wav;*.aif;*.aiff;*.flac;*.mp3;*.ogg)|*.wav;*.aif;*.aiff;*.flac;*.mp3;*.ogg|弦修音工程 (*.vpe)|*.vpe|所有文件|*");
+}
+
 void MainComponent::doOpen()
 {
     if (busy) return;
-    chooser = std::make_unique<juce::FileChooser> (juce::String::fromUTF8 ("打开歌声音轨（干声）"), lastDir, "*.wav;*.aif;*.aiff;*.flac;*.mp3;*.ogg");
-    chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles, [this] (const juce::FileChooser& fc)
+    juce::Component::SafePointer<MainComponent> safe (this);
+    requestClose ([safe]
+    {
+        if (! safe) return;
+        safe->chooser = std::make_unique<juce::FileChooser> (juce::String::fromUTF8 ("打开歌声音轨或弦修音工程"), safe->lastDir, openFilters());
+        safe->chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles, [safe] (const juce::FileChooser& fc)
+        {
+            auto f = fc.getResult();
+            if (! safe || ! f.existsAsFile()) return;
+            if (isProjectFile (f) || hasProjectMagic (f))
+            {
+                const auto autoF = autosaveFileFor (f);
+                if (autoF.existsAsFile() && autoF.getLastModificationTime() > f.getLastModificationTime()) safe->offerAutosave (autoF, f);
+                else safe->loadProjectInternal (f, f);
+            }
+            else safe->loadFile (f);
+        });
+    });
+}
+
+void MainComponent::doOpenProject() { doOpen(); }
+
+void MainComponent::doSave()
+{
+    if (proj.audio.numSamples <= 0 || busy) return;
+    if (projectFile == juce::File()) { doSaveAs(); return; }
+    juce::String err;
+    if (saveToFile (projectFile, false, err))
+    {
+        statusNote = juce::String::fromUTF8 ("已保存 ") + projectFile.getFileName();
+        statusNoteUntilMs = juce::Time::getMillisecondCounterHiRes() + 4000.0;
+        refreshToolbarState();
+    }
+    else
+        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, juce::String::fromUTF8 ("保存失败"), err);
+}
+
+void MainComponent::doSaveAs()
+{
+    if (proj.audio.numSamples <= 0 || busy) return;
+    auto start = projectFile != juce::File() ? projectFile : lastDir.getChildFile (juce::File::createLegalFileName (proj.title) + VPE_FILE_EXTENSION);
+    chooser = std::make_unique<juce::FileChooser> (juce::String::fromUTF8 ("保存工程"), start, "*.vpe");
+    juce::Component::SafePointer<MainComponent> safe (this);
+    chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles, [safe] (const juce::FileChooser& fc)
     {
         auto f = fc.getResult();
-        if (f.existsAsFile()) loadFile (f);
+        if (! safe) return;
+        if (f == juce::File()) { safe->pendingQuitAfterSave = nullptr; return; }   // save-as cancelled: keep running
+        auto file = f;
+        if (! file.hasFileExtension ("vpe")) file = file.withFileExtension ("vpe");
+        safe->doSaveAsAt (file);
     });
+}
+
+void MainComponent::doSaveAsAt (const juce::File& f)
+{
+    const auto oldAuto = autosaveTarget();
+    juce::String err;
+    if (saveToFile (f, false, err))
+    {
+        projectFile = f;
+        lastDir = f.getParentDirectory();
+        if (oldAuto != juce::File() && oldAuto != autosaveTarget()) oldAuto.deleteFile();
+        statusNote = juce::String::fromUTF8 ("已保存 ") + f.getFileName();
+        statusNoteUntilMs = juce::Time::getMillisecondCounterHiRes() + 4000.0;
+        refreshToolbarState();
+    }
+    else
+    {
+        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, juce::String::fromUTF8 ("保存失败"), err);
+        pendingQuitAfterSave = nullptr;
+        return;
+    }
+    if (pendingQuitAfterSave) { auto q = pendingQuitAfterSave; pendingQuitAfterSave = nullptr; q(); }
+}
+
+bool MainComponent::saveToFile (const juce::File& f, bool autosave, juce::String& err)
+{
+    auto view = collectViewState();
+    view.playhead = playheadSeconds();
+    view.loopOn = loopBtn.getToggleState();
+    if (loopBtn.getToggleState() && roll) { view.loopA = std::max (0.0, roll->minStartOfSelected()); view.loopB = roll->maxEndOfSelected(); }
+    ProjectFileMeta m = fileMeta;
+    m.harvest = harvestQuality;
+    m.sourcePath = proj.filePath;
+    m.title = proj.title;
+    m.appVersion = versionString();
+    if (m.created.toMilliseconds() == 0) m.created = juce::Time::getCurrentTime();
+    f.getParentDirectory().createDirectory();
+    if (! saveProjectFile (f, proj, view, m, err)) return false;
+    lastEditMs = juce::Time::getMillisecondCounterHiRes();
+    if (autosave)
+    {
+        lastAutosave = f;
+        lastAutosaveMs = juce::Time::getMillisecondCounterHiRes();
+        statusNote = juce::String::fromUTF8 ("已自动保存 ") + juce::Time::getCurrentTime().toString (false, true).substring (0, 5);
+        statusNoteUntilMs = juce::Time::getMillisecondCounterHiRes() + 4000.0;
+    }
+    else
+    {
+        clearDirty();
+        if (lastAutosave != juce::File() && lastAutosave != f) { lastAutosave.deleteFile(); lastAutosave = juce::File(); }
+        lastAutosaveMs = juce::Time::getMillisecondCounterHiRes();
+    }
+    return true;
+}
+
+void MainComponent::autosaveNow (bool force)
+{
+    if (busy || proj.audio.numSamples <= 0 || proj.track.frameCount() == 0) return;
+    const double now = juce::Time::getMillisecondCounterHiRes();
+    if (! force && (! dirty || now - lastEditMs < 5000.0)) return;    // skip when nothing changed since the last save
+    auto target = autosaveTarget();
+    juce::String err;
+    if (! saveToFile (target, true, err))
+        appendAudioEvent ("autosave failed: " + err);
+}
+
+juce::File MainComponent::autosaveTarget() const
+{
+    if (projectFile != juce::File()) return autosaveFileFor (projectFile);
+    return autosaveFileFor (autosaveFolder().getChildFile (juce::File::createLegalFileName (proj.title) + VPE_FILE_EXTENSION));
+}
+
+ProjectViewState MainComponent::collectViewState() const
+{
+    ProjectViewState v;
+    if (roll) v = roll->getViewState();
+    return v;
+}
+
+void MainComponent::refreshControlsFromProject()
+{
+    snapToggle.setToggleState (proj.snapEnabled, juce::dontSendNotification);
+    rootCombo.setSelectedId (proj.scale.root + 1, juce::dontSendNotification);
+    scaleCombo.setSelectedId (proj.scale.type + 1, juce::dontSendNotification);
+    qualityCombo.setSelectedId (harvestQuality ? 2 : 1, juce::dontSendNotification);
+    sensSlider.setValue (proj.detect.sensitivity * 100.0, juce::dontSendNotification);
+    transSlider.setValue (proj.transitionMs, juce::dontSendNotification);
+}
+
+// Rebuild everything the renderer / GUI need after a .vpe was loaded into proj.
+void MainComponent::loadProjectInternal (const juce::File& f, const juce::File& sourceForAutosave)
+{
+    stopAudition();
+    fallbackPlaying = false;
+    play.stop();
+    rend.stop();
+
+    juce::String err;
+    ProjectFileMeta meta;
+    ProjectViewState view;
+    Project tmp;                                   // load into a scratch project: a broken file leaves the current one untouched
+    if (! loadProjectFile (f, tmp, view, meta, err))
+    {
+        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, juce::String::fromUTF8 ("无法打开工程"),
+                                                juce::String::fromUTF8 ("无法读取工程文件：\n") + f.getFileName() + "\n\n" + err);
+        // make sure the renderer is running again for whatever is still loaded
+        if (proj.audio.numSamples > 0 && proj.track.frameCount() > 0) { rend.setSource (&proj.audio, &proj.track); refreshTargetAndRenderer (0.0, proj.duration()); rend.start(); }
+        return;
+    }
+
+    proj.audio = std::move (tmp.audio);
+    proj.track = std::move (tmp.track);
+    proj.filePath = tmp.filePath;
+    proj.title = tmp.title;
+    proj.transitionMs = tmp.transitionMs;
+    proj.snapEnabled = tmp.snapEnabled;
+    proj.scale = tmp.scale;
+    proj.detect = tmp.detect;
+    proj.restoreNotes (tmp.snapshotMutable()->notes, tmp.peekNextNoteId());
+    fileMeta = meta;
+    harvestQuality = meta.harvest;
+    lastDir = f.getParentDirectory();
+    const bool fromAuto = (f != sourceForAutosave) && f.getFileName().endsWithIgnoreCase (".autosave.vpe");
+    projectFile = fromAuto ? (sourceForAutosave.existsAsFile() ? sourceForAutosave : juce::File()) : f;
+    lastAutosave = fromAuto ? f : juce::File();
+
+    const int ch = std::max (1, std::min (2, proj.audio.numChannels));
+    play.setSourceInfo (proj.audio.numSamples, proj.audio.sampleRate, ch);
+    applyDeviceSetup (proj.audio.sampleRate, 1024);
+    rend.setSource (&proj.audio, &proj.track);
+    refreshTargetAndRenderer (0.0, proj.duration());
+    rend.invalidateAll();
+    rend.start();
+    if (roll) { roll->refreshFromProject(); roll->setViewState (view); }
+    seekTo (view.playhead);
+    loopBtn.setToggleState (view.loopOn, juce::dontSendNotification);
+    updateLoopFromSelection();
+    refreshControlsFromProject();
+    clearDirty();
+    if (fromAuto) { dirty = true; lastEditMs = 0.0; updateWindowTitle(); }   // newer than the saved file
+    refreshInspector();
+    refreshToolbarState();
+    writeAudioLog();
+    appendAudioEvent ("project loaded: " + f.getFileName());
+    statusNote = juce::String::fromUTF8 ("已打开工程 ") + (projectFile != juce::File() ? projectFile.getFileName() : f.getFileName());
+    statusNoteUntilMs = juce::Time::getMillisecondCounterHiRes() + 4000.0;
+}
+
+// When a .vpe has a newer auto-save copy next to it, offer to open that instead.
+void MainComponent::checkAutosaveRecovery (const juce::File& target)
+{
+    const auto autoF = autosaveFileFor (target);
+    if (! autoF.existsAsFile()) return;
+    if (target.existsAsFile() && autoF.getLastModificationTime() <= target.getLastModificationTime()) { autoF.deleteFile(); return; }
+    offerAutosave (autoF, target);
+}
+
+void MainComponent::checkUnsavedAutosave()
+{
+    // an earlier session had edits for this recording that were never saved to a .vpe
+    const auto fake = autosaveFolder().getChildFile (juce::File::createLegalFileName (proj.title) + VPE_FILE_EXTENSION);
+    const auto autoF = autosaveFileFor (fake);
+    if (autoF.existsAsFile()) offerAutosave (autoF, fake);
+}
+
+void MainComponent::offerAutosave (const juce::File& autoF, const juce::File& target)
+{
+    if (suppressAudioAlert) return;              // screenshot / self-test mode
+    juce::Component::SafePointer<MainComponent> safe (this);
+    juce::AlertWindow::showAsync (juce::MessageBoxOptions()
+            .withIconType (juce::MessageBoxIconType::QuestionIcon)
+            .withTitle (juce::String::fromUTF8 ("恢复自动保存"))
+            .withMessage (juce::String::fromUTF8 ("发现比工程文件更新的自动保存：\n") + autoF.getFullPathName() + "\n\n自动保存时间：" + autoF.getLastModificationTime().toString (true, true) + "\n\n要打开自动保存的版本吗？")
+            .withButton (juce::String::fromUTF8 ("打开自动保存"))
+            .withButton (target.existsAsFile() ? juce::String::fromUTF8 ("打开已保存版本") : juce::String::fromUTF8 ("忽略"))
+            .withAssociatedComponent (this),
+        [safe, autoF, target] (int r)
+        {
+            if (! safe) return;
+            if (r == 1) safe->loadProjectInternal (autoF, target);
+            else if (target.existsAsFile()) safe->loadProjectInternal (target, target);
+            else safe->lastAutosave = autoF;
+        });
+}
+
+void MainComponent::requestClose (std::function<void()> onProceed)
+{
+    if (! dirty || proj.audio.numSamples <= 0) { onProceed(); return; }
+    juce::Component::SafePointer<MainComponent> safe (this);
+    juce::AlertWindow::showAsync (juce::MessageBoxOptions()
+            .withIconType (juce::MessageBoxIconType::QuestionIcon)
+            .withTitle (juce::String::fromUTF8 ("未保存的修改"))
+            .withMessage (juce::String::fromUTF8 ("工程“") + proj.title + juce::String::fromUTF8 ("”有未保存的修改。"))
+            .withButton (juce::String::fromUTF8 ("保存"))
+            .withButton (juce::String::fromUTF8 ("不保存"))
+            .withButton (juce::String::fromUTF8 ("取消"))
+            .withAssociatedComponent (this),
+        [safe, onProceed] (int r)
+        {
+            if (! safe) return;
+            if (r == 2) return;                                   // cancel
+            if (r == 1)
+            {
+                if (safe->projectFile != juce::File())
+                {
+                    juce::String err;
+                    if (! safe->saveToFile (safe->projectFile, false, err))
+                    {
+                        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, juce::String::fromUTF8 ("保存失败"), err);
+                        return;                                   // stay open, nothing lost
+                    }
+                    onProceed();
+                }
+                else
+                {
+                    auto* comp = safe.getComponent();
+                    comp->pendingQuitAfterSave = onProceed;
+                    comp->doSaveAs();                             // continues in doSaveAsAt / chooser cancel
+                }
+                return;
+            }
+            safe->clearDirty();
+            onProceed();
+        });
+}
+
+void MainComponent::markDirty()
+{
+    if (proj.audio.numSamples <= 0) return;
+    dirty = true;
+    lastEditMs = juce::Time::getMillisecondCounterHiRes();
+    updateWindowTitle();
+}
+
+void MainComponent::clearDirty()
+{
+    dirty = false;
+    updateWindowTitle();
+}
+
+void MainComponent::updateWindowTitle()
+{
+    const juce::String name = proj.audio.numSamples > 0
+        ? (proj.title + (dirty ? " *" : juce::String()) + juce::String::fromUTF8 (" — ") + vpe::titleWithVersion())
+        : vpe::titleWithVersion();
+    titleLabel.setText (name, juce::dontSendNotification);
+    if (auto* top = getTopLevelComponent()) top->setName (name);
 }
 
 void MainComponent::loadFile (const juce::File& file)
@@ -916,7 +1357,14 @@ void MainComponent::loadFile (const juce::File& file)
     proj.track.clear();
     proj.clearNotes();
     proj.pushUndo();               // allow undo to remove the first detected notes
+    projectFile = juce::File();
+    lastAutosave = juce::File();
+    fileMeta = ProjectFileMeta();
+    fileMeta.sourcePath = proj.filePath;
+    fileMeta.created = juce::Time::getCurrentTime();
+    clearDirty();
     play.setSourceInfo (proj.audio.numSamples, proj.audio.sampleRate, ch);
+    applyDeviceSetup (proj.audio.sampleRate, 1024);      // open the device at the file's rate when offered
     rend.setSource (&proj.audio, &proj.track);
     if (roll) roll->repaint();
     startAnalysis (harvestQuality);
@@ -965,6 +1413,9 @@ void MainComponent::finalizeAnalysis()
         rend.start();
         if (roll) { roll->refreshFromProject(); roll->fitView(); }
         if (roll) roll->setPlayhead (0.0);
+        markDirty();                                    // detected notes: worth saving to a .vpe
+        lastEditMs = 0.0;
+        checkUnsavedAutosave();
     }
     else
     {
@@ -1105,6 +1556,7 @@ void MainComponent::undoEdit()
     if (roll) roll->refreshSnapshotPublic();
     if (roll) roll->repaint();
     refreshInspector();
+    markDirty();
 }
 
 void MainComponent::redoEdit()
@@ -1116,7 +1568,8 @@ void MainComponent::redoEdit()
     auto after = proj.snapshotMutable();
     double a = 0.0, b = proj.duration();
     diffRange (before->notes, after->notes, a, b);
-    notifyEdited (a, b);
+    refreshTargetAndRenderer (a, b);
+    markDirty();
     if (roll) roll->refreshSnapshotPublic();
     if (roll) roll->repaint();
     refreshInspector();
@@ -1125,7 +1578,13 @@ void MainComponent::redoEdit()
 void MainComponent::showHelp()
 {
     const auto msg =
-        (juce::String::fromUTF8 ("弦修音（XianXiuYin） ") + vpe::versionString() + juce::String::fromUTF8 ("\n\n" "基本流程\n" "  1. 打开干声（WAV/MP3/FLAC/AIFF）→ 自动分析音高并检测音符\n" "  2. 在钢琴卷帘上点击 / 框选音符\n" "  3. 上下拖动音符改音高（吸附半音/音阶；按住 Alt 自由微调音分）\n" "  4. 拖动音符左右边缘改变起止时间；双击音符还原音高\n" "  5. 导出 WAV / FLAC / MP3\n\n" "试听\n" "  点击音符 = 试听该音符；拖动音符时持续试听，松手后还会继续 1.2 秒\n" "  空格 = 播放/停止；Esc = 停止试听\n" "  工具栏“音频设置”= 选择输出设备、播放测试音\n\n" "鼠标\n" "  上下拖动音符体 = 改变音高      左右边缘 = 调整长度\n" "  空白处拖动 = 框选             Ctrl/Shift 点选 = 加选 / 切换\n" "  点击标尺 = 定位播放头          Ctrl+滚轮 = 横向缩放\n" "  滚轮 = 垂直滚动               Shift+滚轮 = 横向滚动    Alt+滚轮 = 垂直缩放\n" "  右键音符 = 菜单（分割/合并/删除/颤音设置）\n\n" "键盘\n" "  空格 播放/停止      Delete 删除       Ctrl+Z / Ctrl+Y 撤销/重做\n" "  S 在播放头分割     M 合并            R 还原音高     F 适应窗口\n" "  ↑ / ↓ 选中音符升高/降低一个半音     ← / → 播放头前后 1 秒\n" "  Ctrl+A 全选        Ctrl+C / Ctrl+V 复制 / 粘贴\n\n" "提示：颤音保留 100% = 保留原始颤音；0% = 完全拉直。\n" "音高漂移修正用于只消除缓慢跑调、保留颤音。"));
+        (juce::String::fromUTF8 ("弦修音（XianXiuYin） ") + vpe::versionString() + juce::String::fromUTF8 ("\n\n" "基本流程\n" "  1. 打开干声（WAV/MP3/FLAC/AIFF）→ 自动分析音高并检测音符\n" "  2. 在钢琴卷帘上点击 / 框选音符\n" "  3. 上下拖动音符改音高（吸附半音/音阶；按住 Alt 自由微调音分）\n" "  4. 拖动音符左右边缘改变起止时间；双击音符还原音高\n" "  5. 导出 WAV / FLAC / MP3\n\n" "试听\n" "  点击音符 = 试听该音符；拖动音符时持续试听，松手后还会继续 1.2 秒\n" "  空格 = 播放/停止；Esc = 停止试听\n" "  工具栏“音频设置”= 选择输出设备、播放测试音\n\n" "鼠标\n" "  上下拖动音符体 = 改变音高      左右边缘 = 调整长度\n" "  空白处拖动 = 框选             Ctrl/Shift 点选 = 加选 / 切换\n" "  点击标尺 = 定位播放头          Ctrl+滚轮 = 横向缩放\n" "  滚轮 = 垂直滚动               Shift+滚轮 = 横向滚动    Alt+滚轮 = 垂直缩放\n" "  右键音符 = 菜单（分割/合并/删除/颤音设置）\n\n" "键盘\n" "  空格 播放/停止      Delete 删除       Ctrl+Z / Ctrl+Y 撤销/重做\n" "  S 在播放头分割     M 合并            R 还原音高     F 适应窗口\n" "  ↑ / ↓ 选中音符升高/降低一个半音     ← / → 播放头前后 1 秒\n" "  Ctrl+A 全选        Ctrl+C / Ctrl+V 复制 / 粘贴\n\n"
+          "工程与保存\n"
+          "  Ctrl+S 保存        Ctrl+Shift+S 另存为       Ctrl+O 打开\n"
+          "  工程文件 .vpe 内含原始音频、全部音符与设置，可随时打开继续编辑\n"
+          "  每 5 分钟自动保存：<工程名>.autosave.vpe（与工程同目录）\n"
+          "  再次打开工程或音频时，若自动保存更新，会询问是否恢复\n"
+          "  标题栏 * 表示有未保存的修改；关闭窗口时会提示保存\n\n" "提示：颤音保留 100% = 保留原始颤音；0% = 完全拉直。\n" "音高漂移修正用于只消除缓慢跑调、保留颤音。"));
     juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, juce::String::fromUTF8 ("帮助 / 快捷键"), msg);
 }
 
@@ -1245,7 +1704,72 @@ void MainComponent::selftestEditAndExport (const juce::File& out)
         int okRedo = 1; for (auto& n : a->notes) if (std::abs (n.targetMidi - (n.origMidi + 1.0)) > 1e-9) okRedo = 0;
         selftestLog += juce::String (" redo=") + (okRedo ? "1" : "0");
     }
-    // also exercise split/merge on a copy of the model
+    // project file round-trip (.vpe): save, reload into a scratch project, compare
+    {
+        const auto tmp = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("vpe_selftest_roundtrip.vpe");
+        ProjectFileMeta m; m.title = proj.title; m.sourcePath = proj.filePath;
+        juce::String err;
+        auto view = collectViewState();
+        const bool okSave = saveProjectFile (tmp, proj, view, m, err);
+        Project p2; ProjectViewState v2; ProjectFileMeta m2;
+        const bool okLoad = okSave && loadProjectFile (tmp, p2, v2, m2, err);
+        bool okData = okLoad;
+        if (okLoad)
+        {
+            auto a = proj.snapshot(); auto b = p2.snapshot();
+            okData = a->notes.size() == b->notes.size() && p2.audio.numSamples == proj.audio.numSamples
+                     && std::abs (p2.audio.sampleRate - proj.audio.sampleRate) < 1e-9 && p2.track.frameCount() == proj.track.frameCount();
+            for (size_t i = 0; okData && i < a->notes.size(); ++i)
+                okData = a->notes[i].id == b->notes[i].id && std::abs (a->notes[i].targetMidi - b->notes[i].targetMidi) < 1e-9
+                         && std::abs (a->notes[i].start - b->notes[i].start) < 1e-12 && std::abs (a->notes[i].end - b->notes[i].end) < 1e-12;
+            if (okData && p2.audio.ch.size() == proj.audio.ch.size())
+                for (size_t c = 0; c < p2.audio.ch.size(); ++c)
+                    okData = okData && std::memcmp (p2.audio.ch[c].data(), proj.audio.ch[c].data(), sizeof (float) * (size_t) proj.audio.numSamples) == 0;
+            for (int i = 0; okData && i < p2.track.frameCount(); ++i) okData = p2.track.f0[(size_t) i] == proj.track.f0[(size_t) i];
+            // corrupt a copy: the checksum must reject it
+            auto bad = tmp.getSiblingFile ("vpe_selftest_corrupt.vpe");
+            bad.deleteFile();
+            tmp.copyFileTo (bad);
+            {
+                juce::FileOutputStream os (bad);
+                os.setPosition (std::max ((juce::int64) 8, bad.getSize() / 2));
+                const uint8_t junk = 0x5a;
+                os.write (&junk, 1);
+            }
+            Project p3; ProjectViewState v3; ProjectFileMeta m3; juce::String err3;
+            okData = okData && ! loadProjectFile (bad, p3, v3, m3, err3) && err3.isNotEmpty();
+            bad.deleteFile();
+        }
+        selftestProjectLog = juce::String ("vpe save=") + (okSave ? "1" : "0") + " load=" + (okLoad ? "1" : "0") + " data=" + (okData ? "1" : "0")
+                           + " size=" + juce::String (tmp.getSize()) + (okData ? "" : " err=" + err);
+        fprintf (stderr, "[VPE] SELFTEST project %s\n", selftestProjectLog.toRawUTF8());
+        tmp.deleteFile();
+    }
+    // full UI save / load / autosave path (no dialogs)
+    {
+        const auto tmp = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("vpe_selftest_ui.vpe");
+        tmp.deleteFile();
+        const int before = (int) proj.snapshot()->notes.size();
+        const double ph = playheadSeconds();
+        juce::String err;
+        const bool okSave = saveToFile (tmp, false, err);
+        const bool wasDirty = dirty;
+        loadProjectInternal (tmp, tmp);
+        const bool okLoad = (projectFile == tmp);
+        const int after = (int) proj.snapshot()->notes.size();
+        const bool okAuto = autosaveTarget().getFileName().endsWith (".autosave.vpe");
+        autosaveNow (true);
+        const bool okAutoFile = lastAutosave.existsAsFile();
+        const bool okPh = std::abs (playheadSeconds() - ph) < 0.05;
+        fprintf (stderr, "[VPE] SELFTEST ui-save save=%d dirtyBefore=%d load=%d notes=%d/%d playhead=%d autosave=%d file=%d title='%s' autoName='%s'\n",
+                 (int) okSave, (int) wasDirty, (int) okLoad, before, after, (int) okPh, (int) okAuto, (int) okAutoFile,
+                 titleLabel.getText().toRawUTF8(), autosaveTarget().getFullPathName().toRawUTF8());
+        lastAutosave.deleteFile();
+        tmp.deleteFile();
+        projectFile = juce::File();
+        lastAutosave = juce::File();
+        dirty = true;
+    }
     fprintf (stderr, "[VPE] selftest %s\n", selftestLog.toRawUTF8());
     // audition smoke test: start a note preview and verify the playhead actually advances
     // (works through the timer fallback when no audio device is available, as in CI)

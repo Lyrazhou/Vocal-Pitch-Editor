@@ -1,5 +1,6 @@
 #include "AppLookAndFeel.h"
 #include "Theme.h"
+#include "UiFont.h"
 namespace vpe
 {
 AppLookAndFeel::AppLookAndFeel()
@@ -50,7 +51,23 @@ AppLookAndFeel::AppLookAndFeel()
 
 juce::Font AppLookAndFeel::getTextButtonFont (juce::TextButton&, int buttonHeight)
 {
-    return juce::Font (juce::jmin (15.0f, (float) buttonHeight * 0.5f));
+    return uiFont (juce::jmin (15.0f, (float) buttonHeight * 0.5f));
+}
+
+juce::Font AppLookAndFeel::getLabelFont (juce::Label& l)
+{
+    const auto f = l.getFont();
+    return f.getTypefaceName().isEmpty() ? uiFont (f.getHeight()) : f;
+}
+
+juce::Font AppLookAndFeel::getComboBoxFont (juce::ComboBox&)
+{
+    return uiFont (14.0f);
+}
+
+juce::Font AppLookAndFeel::getPopupMenuFont()
+{
+    return uiFont (15.0f);
 }
 
 void AppLookAndFeel::drawButtonBackground (juce::Graphics& g, juce::Button& b, const juce::Colour& backgroundColour,
@@ -89,7 +106,7 @@ void AppLookAndFeel::drawToggleButton (juce::Graphics& g, juce::ToggleButton& b,
         g.strokePath (p, juce::PathStrokeType (2.2f));
     }
     g.setColour (b.isEnabled() ? Col::text : Col::textDim);
-    g.setFont (juce::Font (14.0f));
+    g.setFont (uiFont (14.0f));
     g.drawText (b.getButtonText(), juce::Rectangle<float> (box + 8.0f, 0, (float) b.getWidth() - box - 8.0f, h), juce::Justification::centredLeft);
 }
 

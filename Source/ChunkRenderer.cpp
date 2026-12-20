@@ -82,12 +82,20 @@ bool ChunkRenderer::fetchChunk (int idx, std::shared_ptr<const ChunkBuffers>& ou
     return true;
 }
 
+bool ChunkRenderer::isChunkReady (int idx) const
+{
+    if (idx < 0 || idx >= (int) chunkPtrs.size()) return false;
+    return chunkPtrs[(size_t) idx]->renderedVersion.load() > 0;
+}
+
 void ChunkRenderer::start()
 {
     stop();
     if (chunkPtrs.empty() || ! src) return;
     quit.store (false);
-    const int n = std::min (2, std::max (1, (int) std::thread::hardware_concurrency()));
+    // one renderer thread per core minus the GUI / audio thread, 2..5 threads
+    const int cores = std::max (1, (int) std::thread::hardware_concurrency());
+    const int n = std::max (1, std::min (5, cores - 1));
     for (int i = 0; i < n; ++i) workers.emplace_back ([this] { workerLoop(); });
 }
 
@@ -151,6 +159,8 @@ bool ChunkRenderer::renderOne (int idx)
 
 void ChunkRenderer::workerLoop()
 {
+    activeWorkers.fetch_add (1);
+    struct Dec { std::atomic<int>& a; ~Dec() { a.fetch_sub (1); } } dec { activeWorkers };
     while (! quit.load())
     {
         int best = -1;

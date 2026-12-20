@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
-project(VocalPitchEditor VERSION 26.12.18 LANGUAGES C CXX)
-set(VPE_VERSION_STRING "v261218A" CACHE STRING "Display version (release date YYMMDD + letter)")
+project(VocalPitchEditor VERSION 26.12.20 LANGUAGES C CXX)
+set(VPE_VERSION_STRING "v261220A" CACHE STRING "Display version (release date YYMMDD + letter)")
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -38,6 +38,7 @@ target_include_directories(vpe_world PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/vendor/
 set(VPE_CORE_SOURCES
     Source/WorldEngine.cpp
     Source/Project.cpp
+    Source/ProjectFile.cpp
     Source/ChunkRenderer.cpp)
 
 # ---------------------------------------------------------------- MP3 export (libmp3lame)
@@ -70,6 +71,11 @@ if(VPE_BUILD_TESTS)
     target_include_directories(vpe_player_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/Source")
     target_compile_definitions(vpe_player_test PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_STANDALONE_APPLICATION=1)
     target_link_libraries(vpe_player_test PRIVATE vpe_world juce::juce_core juce::juce_audio_formats juce::juce_recommended_config_flags)
+
+    add_executable(vpe_project_test ${VPE_CORE_SOURCES} tools/project_test.cpp)
+    target_include_directories(vpe_project_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/Source")
+    target_compile_definitions(vpe_project_test PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_STANDALONE_APPLICATION=1)
+    target_link_libraries(vpe_project_test PRIVATE vpe_world juce::juce_core juce::juce_recommended_config_flags)
 endif()
 
 # ---------------------------------------------------------------- GUI application
@@ -92,6 +98,7 @@ target_sources(VocalPitchEditor PRIVATE ${VPE_CORE_SOURCES} ${VPE_UI_SOURCES} So
 
 target_compile_definitions(VocalPitchEditor PRIVATE
     VPE_VERSION_STRING="${VPE_VERSION_STRING}"
+    JUCE_USE_MP3AUDIOFORMAT=1
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0
     JUCE_MODAL_LOOPS_PERMITTED=1

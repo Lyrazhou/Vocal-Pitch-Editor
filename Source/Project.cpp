@@ -78,6 +78,24 @@ void Project::clearNotes()
     version++;
 }
 
+void Project::restoreNotes (std::vector<Note> newNotes, int nextNoteId)
+{
+    std::lock_guard<std::mutex> l (mtx);
+    notes = std::move (newNotes);
+    undoStack.clear();
+    redoStack.clear();
+    int mx = 0;
+    for (auto& n : notes) mx = std::max (mx, n.id);
+    nextId = std::max (nextNoteId, mx + 1);
+    version++;
+}
+
+int Project::peekNextNoteId() const
+{
+    std::lock_guard<std::mutex> l (mtx);
+    return nextId;
+}
+
 void Project::pushUndo()
 {
     std::lock_guard<std::mutex> l (mtx);

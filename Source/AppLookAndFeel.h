@@ -7,6 +7,9 @@ class AppLookAndFeel : public juce::LookAndFeel_V4
 public:
     AppLookAndFeel();
     juce::Font getTextButtonFont (juce::TextButton&, int buttonHeight) override;
+    juce::Font getLabelFont (juce::Label&) override;
+    juce::Font getComboBoxFont (juce::ComboBox&) override;
+    juce::Font getPopupMenuFont() override;
     void drawButtonBackground (juce::Graphics&, juce::Button&, const juce::Colour& backgroundColour,
                                bool isMouseOverButton, bool isButtonDown) override;
     void drawToggleButton (juce::Graphics&, juce::ToggleButton&, bool isMouseOverButton, bool isButtonDown) override;

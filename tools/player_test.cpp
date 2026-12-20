@@ -76,6 +76,15 @@ int main (int argc, char** argv)
     rend.setNotes (ns, tgt, 0.0, pr.duration());
     rend.start();
 
+    {
+        const auto r0 = std::chrono::steady_clock::now();
+        while (rend.renderedCount() < rend.numChunks() && std::chrono::duration<double> (std::chrono::steady_clock::now() - r0).count() < 60.0)
+            std::this_thread::sleep_for (std::chrono::milliseconds (2));
+        printf ("prerender: %d chunks in %.0f ms (%.0f ms/chunk of %.2f s audio)\n", rend.numChunks(),
+                std::chrono::duration<double, std::milli> (std::chrono::steady_clock::now() - r0).count(),
+                std::chrono::duration<double, std::milli> (std::chrono::steady_clock::now() - r0).count() / rend.numChunks(),
+                0.75);
+    }
     ChunkPlayer play;
     play.setRenderer (&rend);
     play.setSourceInfo (pr.audio.numSamples, pr.audio.sampleRate, 1);
@@ -93,8 +102,11 @@ int main (int argc, char** argv)
     while (done < outLen - 16)
     {
         if (std::chrono::duration<double> (std::chrono::steady_clock::now() - t0).count() > 120.0) { puts ("timeout"); break; }
+        // real devices just wait for the chunk (the player holds its position); the test waits too
+        while (! play.isChunkReady (play.getPosition()) && std::chrono::duration<double> (std::chrono::steady_clock::now() - t0).count() < 120.0)
+            std::this_thread::sleep_for (std::chrono::milliseconds (2));
         juce::AudioSourceChannelInfo info (&buf, 0, 512);
-        play.getNextAudioBlock (info);           // may return silence while a chunk is being rendered
+        play.getNextAudioBlock (info);
         const int n = (int) std::min ((juce::int64) 512, outLen - done);
         std::memcpy (out.data() + done, buf.getReadPointer (0), sizeof (float) * (size_t) n);
         done += n;
@@ -107,7 +119,7 @@ int main (int argc, char** argv)
     const int sr = 44100;
     for (int i = 0; i < sr; ++i) if (std::abs (out[(size_t) i]) > 1e-5f) ++silent;
     for (float v : out) if (v == 0.0f) ++zeros;
-    printf ("stream: %.0f ms wall, first-second nonzero samples %d/%d, zero samples %d/%d\n", ms, silent, sr, zeros, (int) out.size());
+    printf ("stream: %.0f ms wall, first-second nonzero samples %d/%d, zero samples %d/%d, starved blocks %lld\n", ms, silent, sr, zeros, (int) out.size(), (long long) play.getStarvedBlocks());
     const double base[4] = { 261.63, 329.63, 392.0, 440.0 };
     int bad = 0;
     for (int k = 0; k < 4; ++k)

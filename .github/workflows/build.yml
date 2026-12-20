@@ -41,10 +41,12 @@ jobs:
       - name: Configure & build
         run: |
           cmake -S . -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release -DVPE_BUILD_TESTS=ON
-          cmake --build build-linux --target VocalPitchEditor vpe_core_test vpe_player_test -j2
+          cmake --build build-linux --target VocalPitchEditor vpe_core_test vpe_player_test vpe_project_test -j2
       - name: Core test
         run: ./build-linux/vpe_core_test
       - name: Player test
         run: ./build-linux/vpe_player_test testdata/sample_notes_C4_E4_G4_A4.wav
+      - name: Project file test
+        run: ./build-linux/vpe_project_test
       - name: GUI selftest (xvfb)
         run: timeout 120 xvfb-run -a ./build-linux/VocalPitchEditor_artefacts/Release/XianXiuYin testdata/sample_notes_C4_E4_G4_A4.wav --selftest /tmp/selftest.wav

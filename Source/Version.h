@@ -2,9 +2,10 @@
 #include <juce_core/juce_core.h>
 
 // Release version scheme: release date (YYMMDD) + letter for the Nth release of that day.
-// 2026-12-18, first release of the day -> v261218A  (set VPE_VERSION_STRING in CMakeLists.txt)
+// 2026-12-18, first release of the day -> v261218A
+// 2026-12-20, first release of the day -> v261220A  (set VPE_VERSION_STRING in CMakeLists.txt)
 #ifndef VPE_VERSION_STRING
- #define VPE_VERSION_STRING "v261218A"
+ #define VPE_VERSION_STRING "v261220A"
 #endif
 
 namespace vpe

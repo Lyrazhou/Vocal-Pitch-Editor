@@ -41,6 +41,8 @@ public:
     int  numChunks() const { return (int) chunkPtrs.size(); }
 
     bool fetchChunk (int idx, std::shared_ptr<const ChunkBuffers>& out);   // try-lock, audio thread safe
+    bool isChunkReady (int idx) const;                                     // lock-free
+    int  busyWorkers() const { return activeWorkers.load(); }
     int  renderedCount() const;
 
 private:
@@ -73,6 +75,7 @@ private:
     std::condition_variable cv;
     std::mutex cvMtx;
     std::atomic<int> rendered { 0 };
+    std::atomic<int> activeWorkers { 0 };
 };
 
 } // namespace vpe

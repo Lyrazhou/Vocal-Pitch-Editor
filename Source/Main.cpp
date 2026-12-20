@@ -32,6 +32,7 @@ public:
         : DocumentWindow (vpe::titleWithVersion(), juce::Colour (0xff17191d), allButtons)
     {
         setUsingNativeTitleBar (true);
+        setResizeLimits (1240, 700, 8192, 8192);
         setContentOwned (new vpe::MainComponent (file), true);
         setSize (1400, 900);
         setVisible (true);
@@ -70,7 +71,16 @@ public:
             });
         }
     }
-    void closeButtonPressed() override { juce::JUCEApplication::getInstance()->systemRequestedQuit(); }
+    void closeButtonPressed() override
+    {
+        auto* c = dynamic_cast<vpe::MainComponent*> (getContentComponent());
+        if (! c) { juce::JUCEApplication::getInstance()->systemRequestedQuit(); return; }
+        juce::Component::SafePointer<MainWindow> safe (this);
+        c->requestClose ([safe]
+        {
+            if (safe) juce::JUCEApplication::getInstance()->systemRequestedQuit();
+        });
+    }
     std::unique_ptr<SelfTester> tester;
 };
 

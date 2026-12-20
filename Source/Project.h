@@ -66,6 +66,9 @@ public:
     void setAllNotes (std::vector<Note> newNotes);                     // bumps version
 
     void clearNotes();
+    // replace everything (loading a .vpe): notes, next id; undo/redo history is cleared
+    void restoreNotes (std::vector<Note> newNotes, int nextNoteId);
+    int  peekNextNoteId() const;
 
     // ---- detection (uses track)
     void detectNotes();
