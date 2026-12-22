@@ -1006,7 +1006,18 @@ void MainComponent::hideBusy()
 
 static juce::String openFilters()
 {
-    return juce::String::fromUTF8 ("歌声音轨 (*.wav;*.aif;*.aiff;*.flac;*.mp3;*.ogg)|*.wav;*.aif;*.aiff;*.flac;*.mp3;*.ogg|弦修音工程 (*.vpe)|*.vpe|所有文件|*");
+   #if JUCE_WINDOWS
+    // JUCE 7.0.12 hands the filter string to the native Windows dialog as a single
+    // IFileDialog filter spec whose name and pattern are both this string (and it
+    // turns every ',' into ';'). A "description|pattern" style string (as used by Tk
+    // or old Win32 dialogs) therefore left the file list showing only one type.
+    // Windows wants plain ';'-separated wildcards.
+    return "*.wav;*.aif;*.aiff;*.flac;*.mp3;*.ogg;*.vpe";
+   #else
+    // JUCE's own dialogs split this on ';' into "description" / "patterns" pairs
+    // (avoid ',' inside descriptions: the GTK backend also splits on ',').
+    return juce::String::fromUTF8 ("音频文件:*.wav;*.aif;*.aiff;*.flac;*.mp3;*.ogg;弦修音工程:*.vpe;所有文件:*");
+   #endif
 }
 
 void MainComponent::doOpen()
@@ -1249,6 +1260,15 @@ void MainComponent::offerAutosave (const juce::File& autoF, const juce::File& ta
         });
 }
 
+// JUCE's LookAndFeel_V2::createAlertWindow maps a 3-button dialog as
+// button1 -> 1, button2 -> 2, button3 -> 0 (the third button is also the Esc key).
+CloseAction closeActionForResult (int result)
+{
+    if (result == 1) return CloseAction::save;
+    if (result == 2) return CloseAction::discard;
+    return CloseAction::cancel;                                   // 0: cancel / Esc / window closed
+}
+
 void MainComponent::requestClose (std::function<void()> onProceed)
 {
     if (! dirty || proj.audio.numSamples <= 0) { onProceed(); return; }
@@ -1263,31 +1283,38 @@ void MainComponent::requestClose (std::function<void()> onProceed)
             .withAssociatedComponent (this),
         [safe, onProceed] (int r)
         {
-            if (! safe) return;
-            if (r == 2) return;                                   // cancel
-            if (r == 1)
-            {
-                if (safe->projectFile != juce::File())
-                {
-                    juce::String err;
-                    if (! safe->saveToFile (safe->projectFile, false, err))
-                    {
-                        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, juce::String::fromUTF8 ("保存失败"), err);
-                        return;                                   // stay open, nothing lost
-                    }
-                    onProceed();
-                }
-                else
-                {
-                    auto* comp = safe.getComponent();
-                    comp->pendingQuitAfterSave = onProceed;
-                    comp->doSaveAs();                             // continues in doSaveAsAt / chooser cancel
-                }
-                return;
-            }
-            safe->clearDirty();
-            onProceed();
+            if (safe) safe->handleCloseResult (r, std::move (onProceed));
         });
+}
+
+void MainComponent::handleCloseResult (int r, std::function<void()> onProceed)
+{
+    switch (closeActionForResult (r))
+    {
+    case CloseAction::cancel:
+        return;                                                   // stay open, nothing lost
+    case CloseAction::discard:
+        clearDirty();
+        onProceed();
+        return;
+    case CloseAction::save:
+        break;
+    }
+    if (projectFile != juce::File())
+    {
+        juce::String err;
+        if (! saveToFile (projectFile, false, err))
+        {
+            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, juce::String::fromUTF8 ("保存失败"), err);
+            return;                                               // stay open, nothing lost
+        }
+        onProceed();
+    }
+    else
+    {
+        pendingQuitAfterSave = std::move (onProceed);
+        doSaveAs();                                               // continues in doSaveAsAt / chooser cancel
+    }
 }
 
 void MainComponent::markDirty()
@@ -1769,6 +1796,26 @@ void MainComponent::selftestEditAndExport (const juce::File& out)
         projectFile = juce::File();
         lastAutosave = juce::File();
         dirty = true;
+    }
+    {
+        const bool okClose = closeActionForResult (1) == CloseAction::save
+                          && closeActionForResult (2) == CloseAction::discard
+                          && closeActionForResult (0) == CloseAction::cancel;
+        const juce::String of = openFilters();
+       #if JUCE_WINDOWS
+        const bool okFilter = ! of.containsChar ('|') && ! of.containsChar (':') && of.contains ("*.wav") && of.contains ("*.mp3") && of.contains ("*.vpe");
+       #else
+        const bool okFilter = ! of.containsChar ('|') && of.startsWith ("音频文件:*.wav") && of.contains (";所有文件:*");
+       #endif
+        fprintf (stderr, "[VPE] SELFTEST close 1=save 2=discard 0=cancel ok=%d filter=%d '%s'\n", (int) okClose, (int) okFilter, of.toRawUTF8());
+        // full close-dialog result path: 取消 must keep the app open, 不保存 must quit and drop changes
+        markDirty();
+        bool quit = false;
+        handleCloseResult (0, [&] { quit = true; });
+        const bool cancelKeeps = ! quit && dirty;
+        handleCloseResult (2, [&] { quit = true; });
+        const bool discardQuits = quit && ! dirty;
+        fprintf (stderr, "[VPE] SELFTEST close-path cancel-keeps=%d discard-quits=%d ok=%d\n", (int) cancelKeeps, (int) discardQuits, (int) (cancelKeeps && discardQuits));
     }
     fprintf (stderr, "[VPE] selftest %s\n", selftestLog.toRawUTF8());
     // audition smoke test: start a note preview and verify the playhead actually advances

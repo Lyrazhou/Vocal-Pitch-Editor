@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
-project(VocalPitchEditor VERSION 26.12.20 LANGUAGES C CXX)
-set(VPE_VERSION_STRING "v261220A" CACHE STRING "Display version (release date YYMMDD + letter)")
+project(VocalPitchEditor VERSION 26.12.22 LANGUAGES C CXX)
+set(VPE_VERSION_STRING "v261222A" CACHE STRING "Display version (release date YYMMDD + letter)")
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

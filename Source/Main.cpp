@@ -28,7 +28,7 @@ public:
 class MainWindow : public juce::DocumentWindow
 {
 public:
-    MainWindow (const juce::String& file, const juce::String& shotPath, const juce::String& selftestPath = {})
+    MainWindow (const juce::String& file, const juce::String& shotPath, const juce::String& selftestPath = {}, bool closeDialogTest = false)
         : DocumentWindow (vpe::titleWithVersion(), juce::Colour (0xff17191d), allButtons)
     {
         setUsingNativeTitleBar (true);
@@ -49,6 +49,13 @@ public:
            #endif
             if (auto* d = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay())
                 setBounds (d->userArea);
+        }
+        if (closeDialogTest)
+        {
+            // hidden GUI regression test: ask to close 30 s after launch, so the
+            // "unsaved changes" alert (保存 / 不保存 / 取消) can be clicked by xdotool
+            juce::Component::SafePointer<MainWindow> safe (this);
+            juce::Timer::callAfterDelay (30000, [safe] { if (safe) safe->closeButtonPressed(); });
         }
         if (selftestPath.isNotEmpty()) tester = std::make_unique<SelfTester> (dynamic_cast<vpe::MainComponent*> (getContentComponent()), juce::File (selftestPath));
         if (shotPath.isNotEmpty())
@@ -93,14 +100,17 @@ public:
     {
         const auto args = getCommandLineParameterArray();
         juce::String file, shot, selftest;
+        bool closeDialogTest = false;
         for (int i = 0; i < args.size(); ++i)
         {
             if (args[i] == "--shot" && i + 1 < args.size()) shot = args[++i];
             else if (args[i] == "--selftest" && i + 1 < args.size()) selftest = args[++i];
+            else if (args[i] == "--close-dialog-test") closeDialogTest = true;
             else if (! args[i].startsWith ("--")) file = args[i];
         }
         vpe::MainComponent::setSuppressAudioAlert (shot.isNotEmpty() || selftest.isNotEmpty());
-        w = std::make_unique<MainWindow> (file, shot, selftest);
+        if (closeDialogTest) vpe::MainComponent::setSuppressAudioAlert (true);
+        w = std::make_unique<MainWindow> (file, shot, selftest, closeDialogTest);
     }
     void shutdown() override { w.reset(); }
     void systemRequestedQuit() override { quit(); }

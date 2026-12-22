@@ -33,6 +33,9 @@ private:
     bool indet = false;
 };
 
+enum class CloseAction { save, discard, cancel };
+CloseAction closeActionForResult (int alertWindowResult);
+
 class MainComponent : public juce::AudioAppComponent,
                       private juce::Timer
 {
@@ -84,6 +87,8 @@ public:
     juce::File getProjectFile() const { return projectFile; }
     // close request from the window: offers to save; calls onProceed (message thread) when the app may quit
     void requestClose (std::function<void()> onProceed);
+    // Handles the result of the "unsaved changes" alert (1 = 保存, 2 = 不保存, 0 = 取消/Esc).
+    void handleCloseResult (int alertWindowResult, std::function<void()> onProceed);
     void doExport();
     void doDetect();
     void doFit();

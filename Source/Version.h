@@ -3,9 +3,10 @@
 
 // Release version scheme: release date (YYMMDD) + letter for the Nth release of that day.
 // 2026-12-18, first release of the day -> v261218A
-// 2026-12-20, first release of the day -> v261220A  (set VPE_VERSION_STRING in CMakeLists.txt)
+// 2026-12-20, first release of the day -> v261220A
+// 2026-12-22, first release of the day -> v261222A  (open-dialog filter, close dialog 不保存/取消)
 #ifndef VPE_VERSION_STRING
- #define VPE_VERSION_STRING "v261220A"
+ #define VPE_VERSION_STRING "v261222A"
 #endif
 
 namespace vpe
